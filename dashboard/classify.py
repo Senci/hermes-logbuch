@@ -7,7 +7,7 @@ withheld whole (placeholder WITHHELD, D53); every other text is redacted first a
 then cut to 400 chars. The text travels in a 0600 query file under $HERMES_HOME/logbuch/tmp/ (removed in a
 `finally`), never in argv. The reply must be strict JSON {topic, value, summary}; anything else is an
 error and stores nothing. Storage and precedence (manual > llm > rule) are `store_llm_label`.
-The desktop lists `--source tool` sessions in project lanes, so each call's session is deleted once its
+The desktop lists `--source tool` sessions in project lanes (Hermes PR 134756 is open), so each call's session is deleted once its
 reply is read: the label lives in labels.db, the session holds nothing else.
 """
 
