@@ -1,5 +1,5 @@
 name: logbuch
-version: "0.1.3"
+version: "0.2.0"
 manifest_version: 2
 description: Value-ranked view of the profile's interactive Hermes sessions in Hermes Desktop, with rule, model and manual labels, open loose ends and a weekly Markdown digest.
 author: Senad Ličina
@@ -17,7 +17,7 @@ config_schema:
   classify_model:
     type: string
     default: claude-haiku-5-5
-    description: Model that POST /classify labels sessions with.
+    description: Model that the Label button (POST /classify) labels sessions with.
   provider:
     type: string
     default: anthropic
@@ -29,4 +29,4 @@ config_schema:
   classify_limit:
     type: integer
     default: 20
-    description: Sessions labelled per POST /classify when the request names no limit (at most 50).
+    description: Sessions labelled per Label press or POST /classify without a limit (at most 50).

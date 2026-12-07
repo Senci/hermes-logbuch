@@ -8,12 +8,12 @@ import { fileURLToPath } from 'node:url'
 import { CSS } from '../desktop/src/css.js'
 import { ICON_SET, iconBody, staticBody } from '../desktop/src/icons.js'
 import {
-  anyState, badgeFor, badgeIndex, badgeStates, bucket, canSave, clipSummary, currentWeek, digestCount, draftFor, evidenceOf,
+  anyState, badgeFor, badgeIndex, badgeStates, bucket, canSave, classifyDone, classifyOf, classifyPollMs, clipSummary, currentWeek, digestCount, draftFor, evidenceOf,
   filterBase, filterItems, fmtDate, groupItems, isLoose, nextSort, normalizeCollapsed, normalizeFilters, normalizeSort, parseWeek,
-  putBody, scoreOf, shiftWeek, sortItems, stateCounts, stateOf, stateTip, summarize, summaryOf, weekOfEpoch
+  putBody, rowMark, scoreOf, shiftWeek, sortItems, stateCounts, stateOf, stateTip, summarize, summaryOf, weekOfEpoch
 } from '../desktop/src/logic.js'
 import {
-  ACTION_ID, DEFAULT_FILTERS, HIDE_NOTE, KEYBIND, NAV_DATA, NAV_ORDER, PANE_DATA, PANE_ID, PATH, POLL_MS, STATES, STATE_IDS, UNLABELLED
+  ACTION_ID, CLASSIFY_POLL_MS, DEFAULT_FILTERS, HIDE_NOTE, KEYBIND, NAV_DATA, NAV_ORDER, PANE_DATA, PANE_ID, PATH, POLL_MS, STATES, STATE_IDS, UNLABELLED
 } from '../desktop/src/model.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -346,6 +346,37 @@ t('orange state tone has contrast >= 3:1 on the dark and the light pane', () => 
   const light = ratio(mix(orange, [0x18, 0x18, 0x1b], 0.8), [0xff, 0xff, 0xff])
   assert.ok(dark >= 3, `dark ${dark.toFixed(2)}`)
   assert.ok(light >= 3, `light ${light.toFixed(2)}`)
+})
+
+t('classify state: idle on an older backend, pending ids, unlabelled count, fast poll only while running', () => {
+  const items = [mk('a', { label: null }), mk('b', { label: lab('INFRA', 2) }), mk('c', { label: null })]
+  const old = classifyOf({ items })
+  assert.equal(old.supported, false)
+  assert.equal(old.running, false)
+  assert.equal(classifyPollMs({ items }), POLL_MS)
+  const live = classifyOf({ items, classify: { running: true, pending: ['a'], model: 'm', limit: 20, last: null } })
+  assert.deepEqual([live.supported, live.running, [...live.pending], live.unlabelled, live.limit, live.model], [true, true, ['a'], 2, 20, 'm'])
+  assert.equal(classifyPollMs({ items, classify: { running: true, pending: [] } }), CLASSIFY_POLL_MS)
+  assert.ok(CLASSIFY_POLL_MS < POLL_MS)
+  assert.equal(classifyOf(undefined).unlabelled, 0)
+})
+
+t('row mark: await while its label is on the way, dim while unlabelled, none once labelled', () => {
+  const pending = new Set(['a'])
+  assert.equal(rowMark(mk('a', { label: null }), pending), 'await')
+  assert.equal(rowMark(mk('c', { label: null }), pending), 'dim')
+  assert.equal(rowMark(mk('b', { label: lab('INFRA', 2) }), pending), '')
+})
+
+t('classify done note names labelled, kept manual and failed counts', () => {
+  assert.equal(classifyDone({ labelled: 3, skipped: 0, errors: 0 }), 'Logbuch: 3 labelled')
+  assert.equal(classifyDone({ labelled: 1, skipped: 1, errors: 2 }), 'Logbuch: 1 labelled, 1 kept manual, 2 failed (see the backend log)')
+})
+
+t('the CSS dims unlabelled rows and pulses pending ones, still under reduced motion', () => {
+  assert.ok(/\.lb-row\.dim \.lb-l1/.test(CSS))
+  assert.ok(/\.lb-row\.await \.lb-l1[^{]*\{animation:lb-pend/.test(CSS))
+  assert.ok(/prefers-reduced-motion:reduce\)\{\.lb-row\.await[^}]*animation:none/.test(CSS))
 })
 
 const files = readdirSync(srcDir).filter(f => f.endsWith('.js'))

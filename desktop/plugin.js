@@ -105,6 +105,10 @@ var CSS = `
 .lb-badge.p1{color:color-mix(in srgb,var(--ui-green) 80%,var(--ui-text-primary))}
 .lb-badge.p2{color:color-mix(in srgb,var(--ui-yellow) 80%,var(--ui-text-primary))}
 .lb-badge.critical{color:color-mix(in srgb,var(--ui-red) 80%,var(--ui-text-primary));background:color-mix(in srgb,var(--ui-red) 12%,transparent)}
+@keyframes lb-pend{0%,100%{opacity:.35}50%{opacity:.8}}
+.lb-row.dim .lb-l1,.lb-row.dim .lb-l2{opacity:.6}
+.lb-row.await .lb-l1,.lb-row.await .lb-l2{animation:lb-pend 1.8s ease-in-out infinite}
+@media (prefers-reduced-motion:reduce){.lb-row.await .lb-l1,.lb-row.await .lb-l2{animation:none;opacity:.5}}
 `;
 
 // desktop/src/data.js
@@ -128,6 +132,7 @@ var PANE_ID = `${ID}:pane`;
 var ACTION_ID = "logbuch.reveal";
 var KEYBIND = "mod+alt+l";
 var POLL_MS = 6e4;
+var CLASSIFY_POLL_MS = 3e3;
 var NAV_ORDER = 53;
 var HIDE_NOTE = "The Logbuch tab only hides: use its tab menu or Ctrl+K (Logbuch) to hide or show it, and Ctrl+J to fold the whole Files zone with it. The plugin stays on.";
 var PANE_DATA = {
@@ -170,9 +175,6 @@ var STATES = [
 var STATE_IDS = STATES.map((s) => s[0]);
 var DEFAULT_FILTERS = { vals: { 3: true, 2: true, 1: false, 0: false }, loose: false, q: "", states: {} };
 
-// desktop/src/state.js
-import { atom as atom2 } from "@hermes/plugin-sdk";
-
 // desktop/src/logic.js
 var num = (n) => Number.isFinite(n) ? n : 0;
 var valueOf = (it) => it.label && Number.isInteger(it.label.value) ? it.label.value : null;
@@ -188,6 +190,24 @@ var stateTip = (it) => {
   const row = STATES.find((s) => s[0] === stateOf(it)) || STATES[STATES.length - 1];
   return `${row[1]}: ${evidenceOf(it) || row[4]}`;
 };
+function classifyOf(data) {
+  const c = data && data.classify || {};
+  const items = data && data.items || [];
+  const pending = new Set(Array.isArray(c.pending) ? c.pending : []);
+  const limit = Number.isInteger(c.limit) && c.limit > 0 ? c.limit : 0;
+  return {
+    supported: !!(data && data.classify),
+    running: !!c.running,
+    pending,
+    unlabelled: items.filter((it) => !it.label).length,
+    limit,
+    model: typeof c.model === "string" ? c.model : "",
+    last: c.last && typeof c.last === "object" ? c.last : null
+  };
+}
+var classifyPollMs = (data) => classifyOf(data).running ? CLASSIFY_POLL_MS : POLL_MS;
+var rowMark = (it, pending) => pending.has(it.id) ? "await" : it.label ? "" : "dim";
+var classifyDone = (last) => `Logbuch: ${last.labelled ?? 0} labelled` + (last.skipped ? `, ${last.skipped} kept manual` : "") + (last.errors ? `, ${last.errors} failed (see the backend log)` : "");
 var scoreOf = (it) => bucket(it) * 100 + Math.min(shipped(it), 60) + Math.min(num(it.edits), 40) / 10;
 function normalizeFilters(raw) {
   const vals = { ...DEFAULT_FILTERS.vals };
@@ -358,6 +378,7 @@ function putBody(it, d) {
 }
 
 // desktop/src/state.js
+import { atom as atom2 } from "@hermes/plugin-sdk";
 var api = null;
 var $filters = null;
 var $sort = null;
@@ -395,7 +416,7 @@ function useSessions() {
     queryKey: sessionsKey(conn, profile),
     queryFn: fetchSessions,
     placeholderData: (prev, prevQuery) => prevQuery && prevQuery.queryKey[1] === conn && prevQuery.queryKey[2] === profile ? prev : void 0,
-    pollMs: POLL_MS,
+    pollMs: (query2) => classifyPollMs(query2.state.data),
     staleTime: STALE_MS
   });
   return { ...q, conn, profile };
@@ -410,6 +431,12 @@ async function putLabel(id, body) {
   queryClient2.setQueryData(key, (old) => old ? { ...old, items: old.items.map((i) => i.id === item.id ? item : i) } : old);
   await queryClient2.invalidateQueries({ queryKey: key.slice(0, 3) });
   return item;
+}
+async function startClassify() {
+  const key = sessionsKey(host2.state.connectionId.get() ?? "", host2.state.profile.get() ?? "");
+  const out = await api.rest("/classify", { method: "POST", body: {} });
+  await queryClient2.invalidateQueries({ queryKey: key.slice(0, 3) });
+  return out;
 }
 async function exportDigest(week) {
   const save2 = captureGatewayFileDownload();
@@ -457,7 +484,7 @@ import {
   Tip as Tip2,
   useValue as useValue2
 } from "@hermes/plugin-sdk";
-import { createElement as h2, Fragment, useMemo, useState } from "react";
+import { createElement as h2, Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 // desktop/src/state-icon.js
 import { Tip } from "@hermes/plugin-sdk";
@@ -587,15 +614,17 @@ function RowMenu({ it }) {
     )
   );
 }
-function Row({ it, wide }) {
+function Row({ it, wide, pending }) {
   const v = bucket(it);
   const text = summaryOf(it);
+  const mark = rowMark(it, pending);
   const open = () => openSession(it.id);
   return h2(
     "div",
     {
-      className: `lb-row v${v}`,
+      className: `lb-row v${v}${mark ? ` ${mark}` : ""}`,
       "data-id": it.id,
+      "data-mark": mark || void 0,
       role: "button",
       tabIndex: 0,
       onClick: open,
@@ -611,7 +640,7 @@ function Row({ it, wide }) {
       { className: "lb-l1" },
       h2(
         "span",
-        { className: `lb-pri v${v}`, "data-pri": it.label ? VALUE_LABEL[v] : "?", title: it.label ? void 0 : "Not labelled yet" },
+        { className: `lb-pri v${v}`, "data-pri": it.label ? VALUE_LABEL[v] : "?", title: it.label ? void 0 : mark === "await" ? "Being labelled" : "Not labelled yet" },
         it.label ? VALUE_LABEL[v] : "?"
       ),
       h2(StateIcon, { state: stateOf(it), tip: stateTip(it) }),
@@ -632,7 +661,7 @@ function Row({ it, wide }) {
     )
   );
 }
-function Group({ g, wide, collapsed }) {
+function Group({ g, wide, collapsed, pending }) {
   const closed = !!collapsed[g.key];
   const flip = () => setCollapsed((cur) => {
     const next = { ...cur };
@@ -654,7 +683,7 @@ function Group({ g, wide, collapsed }) {
         `${plural(g.items.length, "session", "sessions")}, ${g.p1} P1, ${g.commit_calls} commit calls, ${g.mr_calls} MR calls`
       )
     ),
-    closed ? null : g.items.map((it) => h2(Row, { key: it.id, it, wide }))
+    closed ? null : g.items.map((it) => h2(Row, { key: it.id, it, wide, pending }))
   );
 }
 function EditForm({ it, topics, start }) {
@@ -779,6 +808,40 @@ function DigestControl({ items }) {
     )
   );
 }
+function ClassifyButton({ data }) {
+  const c = classifyOf(data);
+  const [busy, setBusy] = useState(false);
+  const was = useRef(c.running);
+  useEffect(() => {
+    if (was.current && !c.running && c.last) say(c.last.errors ? "warning" : "success", classifyDone(c.last));
+    was.current = c.running;
+  }, [c.running]);
+  if (!c.supported || !c.running && !c.unlabelled) return null;
+  const n = Math.min(c.unlabelled, c.limit);
+  const run = async () => {
+    setBusy(true);
+    try {
+      const out = await startClassify();
+      const count = out && out.pending && out.pending.length || 0;
+      if (!count) say("info", "Logbuch: no session without a label");
+    } catch (e) {
+      fail("starting the labelling", e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const tip = c.running ? `${plural(c.pending.size, "session", "sessions")} still waiting for ${c.model || "the model"}` : `Send the newest ${plural(n, "unlabelled session", "unlabelled sessions")} to ${c.model || "the classify model"} (first prompt and last reply, redacted). Labels land one by one; manual labels are never overwritten.`;
+  return h2(
+    Tip2,
+    { label: tip },
+    h2(
+      Button,
+      { size: "xs", variant: "outline", disabled: busy || c.running, onClick: run, "data-classify": c.running ? "running" : String(n) },
+      h2(Codicon, { name: c.running ? "loading" : "sparkle", spinning: c.running }),
+      c.running ? `Labelling ${c.pending.size}` : `Label ${n}`
+    )
+  );
+}
 function FilterBars({ groups, counts }) {
   const f = useValue2($filters);
   const sort = useValue2($sort);
@@ -868,6 +931,7 @@ function Body({ q, wide }) {
   const shown = useMemo(() => data ? filterItems(data.items, topics, f) : [], [data, f]);
   const groups = useMemo(() => groupItems(shown, topics, sort), [shown, sort, data]);
   const counts = useMemo(() => stateCounts(data ? filterBase(data.items, topics, f) : []), [data, f]);
+  const pending = useMemo(() => classifyOf(data).pending, [data]);
   const s = summarize(shown);
   if (error && !data) return h2("div", { className: "lb-scroll" }, h2(Unreachable, { error, conn, profile }));
   if (isLoading || !data) return h2("div", { className: "lb-empty" }, h2(Loader, null));
@@ -909,7 +973,7 @@ function Body({ q, wide }) {
           h2(EmptyState, { title: "No session matches these filters" }),
           h2(Button, { size: "xs", variant: "outline", "data-reset": "1", onClick: () => setFilters({ vals: { 3: true, 2: true, 1: true, 0: true }, loose: false, q: "", states: {} }) }, "Show every session")
         )
-      ) : groups.map((g) => h2(Group, { key: g.key, g, wide, collapsed })),
+      ) : groups.map((g) => h2(Group, { key: g.key, g, wide, collapsed, pending })),
       wide && !empty ? h2(
         "div",
         { className: "lb-legend" },
@@ -949,6 +1013,7 @@ function LogbuchPane() {
         { label: "Open the full page" },
         h2(Button, { size: "xs", variant: "ghost", "data-open-page": "1", onClick: () => host3.navigate(PATH) }, h2(Codicon, { name: "link-external" }), "Page")
       ),
+      h2(ClassifyButton, { data: q.data }),
       h2(Refresh, { q })
     ),
     h2(Body, { q, wide: false }),
@@ -965,6 +1030,7 @@ function LogbuchPage() {
       "div",
       { className: "lb-head" },
       h2("span", { className: "lb-title lb-grow" }, "Sessions by business value"),
+      h2(ClassifyButton, { data }),
       h2(DigestControl, { items: data && data.items || [] }),
       h2(
         Tip2,

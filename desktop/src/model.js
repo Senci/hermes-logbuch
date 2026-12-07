@@ -6,6 +6,8 @@ export const PANE_ID = `${ID}:pane`
 export const ACTION_ID = 'logbuch.reveal'
 export const KEYBIND = 'mod+alt+l'
 export const POLL_MS = 60_000
+// While a classify run is going, labels land one by one; poll fast enough to show each.
+export const CLASSIFY_POLL_MS = 3_000
 export const NAV_ORDER = 53
 export const HIDE_NOTE = 'The Logbuch tab only hides: use its tab menu or Ctrl+K (Logbuch) to hide or show it, and Ctrl+J to fold the whole Files zone with it. The plugin stays on.'
 

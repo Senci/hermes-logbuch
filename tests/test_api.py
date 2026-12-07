@@ -69,7 +69,7 @@ class ApiCase(unittest.TestCase):
 class TestSessionsRoute(ApiCase):
     def test_payload_shape(self):
         out = api.sessions()
-        self.assertEqual(sorted(out), ["generated_at", "items", "profile", "schema_ok", "topics"])
+        self.assertEqual(sorted(out), ["classify", "generated_at", "items", "profile", "schema_ok", "topics"])
         self.assertTrue(out["schema_ok"])
         self.assertEqual(out["topics"], support.TEST_RAW["topics"])
         self.assertIsInstance(out["generated_at"], float)

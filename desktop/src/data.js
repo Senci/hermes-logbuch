@@ -3,7 +3,8 @@ import { captureGatewayFileDownload, host, queryClient, useQuery } from '@hermes
 
 import { useBackend, useLiveQuery } from 'hermes-plugin-ui-kit/live.js'
 
-import { ID, POLL_MS, STALE_MS } from './model.js'
+import { classifyPollMs } from './logic.js'
+import { ID, STALE_MS } from './model.js'
 import { api } from './state.js'
 
 const scopeKey = (conn, profile) => [ID, conn, profile]
@@ -19,7 +20,7 @@ export function useSessions() {
     queryFn: fetchSessions,
     placeholderData: (prev, prevQuery) =>
       prevQuery && prevQuery.queryKey[1] === conn && prevQuery.queryKey[2] === profile ? prev : undefined,
-    pollMs: POLL_MS,
+    pollMs: query => classifyPollMs(query.state.data),
     staleTime: STALE_MS
   })
   return { ...q, conn, profile }
@@ -38,6 +39,14 @@ export async function putLabel(id, body) {
   queryClient.setQueryData(key, old => (old ? { ...old, items: old.items.map(i => (i.id === item.id ? item : i)) } : old))
   await queryClient.invalidateQueries({ queryKey: key.slice(0, 3) })
   return item
+}
+
+// Start a background classify run; the refetch shows the pending rows and switches to the fast poll.
+export async function startClassify() {
+  const key = sessionsKey(host.state.connectionId.get() ?? '', host.state.profile.get() ?? '')
+  const out = await api.rest('/classify', { method: 'POST', body: {} })
+  await queryClient.invalidateQueries({ queryKey: key.slice(0, 3) })
+  return out
 }
 
 // Capture the save door right before the request: a file belongs to the connection that wrote it (SDK rule).

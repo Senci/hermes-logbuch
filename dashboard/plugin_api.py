@@ -1,11 +1,13 @@
 """logbuch backend, mounted at /api/plugins/logbuch/.
 
 GET  /sessions        interactive sessions of this profile (compression chains folded into their root)
-                      that did real work, each with a label (rule, llm or manual) or null
+                      that did real work, each with a label (rule, llm or manual) or null, plus the
+                      classify run's progress (classify.status())
 PUT  /labels/{id}     manual override of topic, value, summary and the loose-end mark
 GET  /digest          Markdown digest of the P1 and P2 sessions of one ISO week (?week=YYYY-Www)
 POST /digest/file     the same digest written to $HERMES_HOME/logbuch/digests/, returns {path, name}
-POST /classify        label unlabelled sessions with a model through the hermes CLI (classify.py), 409 while one runs
+POST /classify        start labelling unlabelled sessions with a model through the hermes CLI on a background
+                      thread (classify.py); answers {pending: [ids]} at once, 409 while one runs
 
 state.db is only ever opened read-only; labels live in $HERMES_HOME/logbuch/labels.db, created on the
 first write. Handlers are plain `def` so the threadpool runs the scan, never the event loop. The logic
@@ -62,7 +64,7 @@ def _guard(call, *args):
 @router.get("/sessions")
 def sessions() -> dict:
     home = _home()
-    return svc.sessions_payload(home, _profile(home))
+    return {**svc.sessions_payload(home, _profile(home)), "classify": lb_classify.status()}
 
 
 @router.put("/labels/{session_id}")
@@ -84,4 +86,4 @@ def digest_file(body: dict) -> dict:
 @router.post("/classify")
 def classify(body: dict | None = None) -> dict:
     home = _home()
-    return _guard(lb_classify.run_body, home, body)
+    return _guard(lb_classify.start_body, home, body)

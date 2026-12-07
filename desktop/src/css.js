@@ -78,4 +78,8 @@ export const CSS = `
 .lb-badge.p1{color:color-mix(in srgb,var(--ui-green) 80%,var(--ui-text-primary))}
 .lb-badge.p2{color:color-mix(in srgb,var(--ui-yellow) 80%,var(--ui-text-primary))}
 .lb-badge.critical{color:color-mix(in srgb,var(--ui-red) 80%,var(--ui-text-primary));background:color-mix(in srgb,var(--ui-red) 12%,transparent)}
+@keyframes lb-pend{0%,100%{opacity:.35}50%{opacity:.8}}
+.lb-row.dim .lb-l1,.lb-row.dim .lb-l2{opacity:.6}
+.lb-row.await .lb-l1,.lb-row.await .lb-l2{animation:lb-pend 1.8s ease-in-out infinite}
+@media (prefers-reduced-motion:reduce){.lb-row.await .lb-l1,.lb-row.await .lb-l2{animation:none;opacity:.5}}
 `

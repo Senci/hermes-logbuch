@@ -412,12 +412,15 @@ class TestLimit(unittest.TestCase):
                 classify.clean_limit({"limit": bad}, 20)
             self.assertEqual(ctx.exception.status, 422)
 
-    def test_the_setting_is_the_default_of_run_body(self):
+    def test_the_setting_is_the_default_of_start_body(self):
         support.use_settings(self, classify_limit=3)
-        with mock.patch.object(classify, "run", return_value={}) as run:
-            classify.run_body(Path("/x"), {})
-            classify.run_body(Path("/x"), {"limit": 9})
-        self.assertEqual([c.args[1] for c in run.call_args_list], [3, 9])
+        with mock.patch.object(svc, "unlabelled_items", return_value=[]) as pick, \
+                mock.patch.object(classify, "call_model"):
+            classify.start_body(Path("/x"), {})
+            wait_idle(self)
+            classify.start_body(Path("/x"), {"limit": 9})
+            wait_idle(self)
+        self.assertEqual([c.args[1] for c in pick.call_args_list], [3, 9])
 
 
 class TestRun(ClassifyCase):
@@ -659,6 +662,15 @@ class TestRun(ClassifyCase):
         self.assertEqual(self.tmp_files(), [])
 
 
+def wait_idle(case, seconds: float = 30) -> dict:
+    deadline = time.monotonic() + seconds
+    while classify.status()["running"] and time.monotonic() < deadline:
+        time.sleep(0.05)
+    state = classify.status()
+    case.assertFalse(state["running"], "the classify run never finished")
+    return state
+
+
 class TestRoute(ClassifyCase):
     def setUp(self):
         super().setUp()
@@ -666,18 +678,39 @@ class TestRoute(ClassifyCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_post_classify_labels_and_reports_counts(self):
+    def test_post_classify_answers_at_once_and_labels_in_the_background(self):
         self.add_chain("U1", "MODE:ok one")
         self.add_chain("U2", "MODE:prose two")
-        self.assertEqual(api.classify({"limit": 5}), {"labelled": 1, "skipped": 0, "errors": 1})
-        items = {i["id"]: i for i in api.sessions()["items"]}
+        self.assertEqual(sorted(api.classify({"limit": 5})["pending"]), ["U1", "U2"])
+        state = wait_idle(self)
+        self.assertEqual({k: state["last"][k] for k in ("labelled", "skipped", "errors")}, {"labelled": 1, "skipped": 0, "errors": 1})
+        self.assertEqual(state["pending"], [])
+        out = api.sessions()
+        items = {i["id"]: i for i in out["items"]}
         self.assertEqual(items["U1"]["label"]["source"], "llm")
         self.assertIsNone(items["U2"]["label"])
+        self.assertEqual(out["classify"]["last"]["labelled"], 1)
+
+    def test_sessions_report_the_ids_still_waiting_and_the_model(self):
+        support.use_settings(self, classify_model="m-test", classify_limit=7)
+        self.add_chain("U1", "MODE:hold wait here")
+        api.classify({})
+        try:
+            live = api.sessions()["classify"]
+            self.assertEqual((live["running"], live["pending"], live["model"], live["limit"]), (True, ["U1"], "m-test", 7))
+            with self.assertRaises(HTTPException) as ctx:
+                api.classify({})
+            self.assertEqual(ctx.exception.status_code, 409)
+        finally:
+            wait_idle(self)
+        self.assertEqual(api.sessions()["classify"]["pending"], [])
 
     def test_empty_and_missing_bodies_use_the_default_limit(self):
         self.add_chain("U1", "MODE:ok one")
-        self.assertEqual(api.classify(None)["labelled"], 1)
-        self.assertEqual(api.classify({}), {"labelled": 0, "skipped": 0, "errors": 0})
+        self.assertEqual(api.classify(None)["pending"], ["U1"])
+        self.assertEqual(wait_idle(self)["last"]["labelled"], 1)
+        self.assertEqual(api.classify({})["pending"], [])
+        wait_idle(self)
 
     def test_bad_limits_are_422_and_call_nothing(self):
         self.add_chain("U1", "MODE:ok one")
@@ -693,6 +726,7 @@ class TestRoute(ClassifyCase):
         path = self.home / "state.db"
         before = (path.stat().st_mtime_ns, path.read_bytes())
         api.classify({"limit": 5})
+        wait_idle(self)
         self.assertEqual((path.stat().st_mtime_ns, path.read_bytes()), before)
 
 

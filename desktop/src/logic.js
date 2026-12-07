@@ -1,6 +1,6 @@
 // Pure logic (no SDK, React or DOM) so tests/desktop.test.mjs runs it in plain node.
 
-import { DEFAULT_FILTERS, SORTS, STATE_IDS, STATES, SUMMARY_MAX, UNLABELLED, UNLABELLED_NAME, VALUES } from './model.js'
+import { CLASSIFY_POLL_MS, DEFAULT_FILTERS, POLL_MS, SORTS, STATE_IDS, STATES, SUMMARY_MAX, UNLABELLED, UNLABELLED_NAME, VALUES } from './model.js'
 
 const num = n => (Number.isFinite(n) ? n : 0)
 
@@ -21,6 +21,28 @@ export const stateTip = it => {
   const row = STATES.find(s => s[0] === stateOf(it)) || STATES[STATES.length - 1]
   return `${row[1]}: ${evidenceOf(it) || row[4]}`
 }
+
+// The backend's classify run as the desktop needs it; an older backend without `classify` reads as idle.
+export function classifyOf(data) {
+  const c = (data && data.classify) || {}
+  const items = (data && data.items) || []
+  const pending = new Set(Array.isArray(c.pending) ? c.pending : [])
+  const limit = Number.isInteger(c.limit) && c.limit > 0 ? c.limit : 0
+  return {
+    supported: !!(data && data.classify),
+    running: !!c.running,
+    pending,
+    unlabelled: items.filter(it => !it.label).length,
+    limit,
+    model: typeof c.model === 'string' ? c.model : '',
+    last: c.last && typeof c.last === 'object' ? c.last : null
+  }
+}
+export const classifyPollMs = data => (classifyOf(data).running ? CLASSIFY_POLL_MS : POLL_MS)
+// Row look: `await` while its label is on the way, `dim` while it has none.
+export const rowMark = (it, pending) => (pending.has(it.id) ? 'await' : it.label ? '' : 'dim')
+export const classifyDone = last =>
+  `Logbuch: ${last.labelled ?? 0} labelled` + (last.skipped ? `, ${last.skipped} kept manual` : '') + (last.errors ? `, ${last.errors} failed (see the backend log)` : '')
 
 // build-value-page.py: value * 100 + min(commit and MR calls, 60) + min(edits, 40) / 10.
 export const scoreOf = it => bucket(it) * 100 + Math.min(shipped(it), 60) + Math.min(num(it.edits), 40) / 10

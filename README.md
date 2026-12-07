@@ -17,10 +17,10 @@ Settings live in Hermes Desktop under Settings, Plugins, Logbuch, and are stored
 | Key | Default | Use |
 |---|---|---|
 | `data_file` | empty | path of the data file; empty means `$HERMES_HOME/logbuch/data.json` when it exists, else the built-in default |
-| `classify_model` | `claude-haiku-5-5` | model that `POST /classify` labels sessions with |
+| `classify_model` | `claude-haiku-5-5` | model that Label (`POST /classify`) labels sessions with |
 | `provider` | `anthropic` | Hermes provider for that model |
 | `profile` | `default` | Hermes profile the classify call runs under |
-| `classify_limit` | `20` | sessions labelled per `POST /classify` when the request names no `limit`; a request never labels more than 50 |
+| `classify_limit` | `20` | sessions labelled per Label press (and per `POST /classify` that names no `limit`); a request never labels more than 50 |
 
 ## Data file
 
@@ -43,7 +43,7 @@ The file is read on every request and cached by modification time, so an edit ap
 - **Pane** (340px, tab "Logbuch" stacked with Files and Review). Three filter rows: value chips `P1`, `P2`, `P3`, `none` with a `Loose ends` chip; the state chips (see States); then search, sort and collapse-all. Topic groups collapse. A row has two lines: the priority pill, the state icon and the summary, then the date, `N commit calls`, `N MR calls` and a `loose end` mark. The header link `Page` opens the full page; the footer holds the weekly digest.
 - **Page** at `/logbuch`: the same list in the `sessions-by-value` layout (adds the session title, turns, tool calls and the id), with the digest control in the header.
 - **Sidebar badge**: `P1` or `P2` at the end of a session row in the left Sessions list, with the session's state icon inside the pill (a plain pill when the state is `none`). A critical session gets a red pill with the critical icon. Every other row (P3, none, not labelled yet) shows nothing. The badge reads the pane's cached answer, so rows cost no request.
-- **Default filter** is P1 plus P2. `none` also covers sessions that have no label yet (shown with a `?`).
+- **Default filter** is P1 plus P2. `none` also covers sessions that have no label yet (shown with a `?` and dimmed); a row whose label is on its way pulses until it lands (static under `prefers-reduced-motion: reduce`).
 - Filters, search text, sort and collapsed topics are remembered in the plugin's storage.
 
 ## States
@@ -70,6 +70,7 @@ Icons are Iconify `line-md` (Material Line Icons, MIT, Vjacheslav Trushkin), ven
 
 - Click a row (or Enter on it): opens the session through the app (`openSession`), not a link.
 - Row menu (the `...` button): set the value (P1, P2, P3, none), edit topic and summary, mark a loose end done or reopen it. Each change is one `PUT /labels/{id}` and the list refetches. A label you save is `manual`: automatic labelling never overwrites it. A session without a label needs a topic and a value, so its menu opens the edit dialog.
+- Label (header of pane and page, shown while sessions have no label): sends the newest unlabelled sessions, up to `classify_limit`, to `classify_model` through `POST /classify`. The backend answers at once and labels in the background, three calls at a time; the list polls every 3 seconds while the run goes, each label replaces its pulsing row as it lands, and a note gives the counts at the end. The tooltip names the model and what is sent. A manual label is never overwritten.
 - Digest: pick an ISO week with the arrows (current week by default) and press `Digest`. The backend writes `logbuch-<week>.md` under its `logbuch/digests/` directory and the app's save dialog hands you the file. The week is grouped by the backend's local time.
 
 ## Keybind and palette
@@ -82,9 +83,9 @@ The Logbuch tab is hide-only, so it has no close button and the plugin stays on.
 
 ## Data flow
 
-Only `POST /classify` sends text to a model. The desktop half sends nothing to a model and never writes into a chat: no composer draft, no submit; rows only open sessions. Everything else (the list, rule labels, states, the digest) is computed locally from the sessions database, which is only ever opened read-only.
+Only `POST /classify` sends text to a model, and the desktop half calls it only from the Label button. The desktop half never writes into a chat: no composer draft, no submit; rows only open sessions. Everything else (the list, rule labels, states, the digest) is computed locally from the sessions database, which is only ever opened read-only.
 
-The labels shown come from the backend in three layers: rules from the data file, then a model call for sessions that have no label yet (only when `POST /classify` is called), then your manual edits. The model call carries only the chain's first user prompt and last assistant reply. A text with any key signal is withheld whole; every other text is redacted (keys, tokens, Bearer values, PEM blocks) and cut to 400 characters. The text goes through `hermes chat --oneshot --safe-mode` in a private query file, never on the command line, using the `classify_model`, `provider` and `profile` settings and your own Hermes login; no API key is involved. The reply must be strict JSON with a topic from your data file, a value from 0 to 3 and a summary, anything else stores nothing. Each call runs as a short Hermes session that the backend deletes (`hermes sessions delete`) as soon as the reply is read, so classifying leaves nothing in the Sessions sidebar or a project lane.
+The labels shown come from the backend in three layers: rules from the data file, then a model call for sessions that have no label yet (only when you press Label or something calls `POST /classify`), then your manual edits. The model call carries only the chain's first user prompt and last assistant reply. A text with any key signal is withheld whole; every other text is redacted (keys, tokens, Bearer values, PEM blocks) and cut to 400 characters. The text goes through `hermes chat --oneshot --safe-mode` in a private query file, never on the command line, using the `classify_model`, `provider` and `profile` settings and your own Hermes login; no API key is involved. The reply must be strict JSON with a topic from your data file, a value from 0 to 3 and a summary, anything else stores nothing. Each call runs as a short Hermes session that the backend deletes (`hermes sessions delete`) as soon as the reply is read, so classifying leaves nothing in the Sessions sidebar or a project lane.
 
 ## Routes
 
@@ -94,13 +95,13 @@ Backend (`/api/plugins/logbuch/`, from the spec):
 
 | Route | Use |
 |---|---|
-| `GET /sessions` | the list, `profile`, `schema_ok`, `topics` |
+| `GET /sessions` | the list, `profile`, `schema_ok`, `topics`, and `classify`: `{running, pending, last, model, limit}` (ids still waiting for a reply, the previous run's counts) |
 | `PUT /labels/{id}` | set value, topic, summary, `loose_end_done` (merged over the stored label, `422` on a bad topic or value) |
-| `POST /classify` | label sessions that have no label (not called from the desktop half) |
+| `POST /classify` | start labelling up to `limit` (default `classify_limit`, at most 50) sessions that have no label; answers `{pending: [ids]}` at once and runs in the background, `409` while a run goes |
 | `GET /digest?week=YYYY-Www` | the digest as Markdown (not called from the desktop half) |
 | `POST /digest/file` | writes the digest file, returns `{path, name}` for the save dialog |
 
-The list polls every 60 seconds. Connection and profile are part of every query, so switching the window's gateway or profile never shows another backend's data. If the backend cannot be reached the pane names the backend and profile it asked; a 404 means that backend does not have the plugin. If the sessions database lacks a column Logbuch reads, `schema_ok` is false and a banner says so.
+The list polls every 60 seconds, every 3 seconds while a classify run goes. Connection and profile are part of every query, so switching the window's gateway or profile never shows another backend's data. If the backend cannot be reached the pane names the backend and profile it asked; a 404 means that backend does not have the plugin. If the sessions database lacks a column Logbuch reads, `schema_ok` is false and a banner says so.
 
 ## Development
 

@@ -22,7 +22,8 @@ import signal
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import lb_data
@@ -42,6 +43,9 @@ MARK = "[redacted]"
 WITHHELD = "[withheld: possible secret]"
 
 _run_lock = threading.Lock()
+# What GET /sessions reports while and after a run: ids still waiting for a reply, the last counts.
+_progress_lock = threading.Lock()
+_progress: dict = {"running": False, "pending": [], "last": None}
 
 _PEM = re.compile(r"-----BEGIN [A-Z0-9 ]+-----.*?(?:-----END [A-Z0-9 ]+-----|\Z)", re.S)
 _BEARER = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
@@ -235,9 +239,58 @@ def clean_limit(body, default: int) -> int:
     return min(raw, MAX_LIMIT)
 
 
-def run_body(home: Path, body) -> dict:
-    """The route's entry: validate `{limit}`, then run with the inherited child environment."""
-    return run(home, clean_limit(body, lb_settings.load()["classify_limit"]))
+def start_body(home: Path, body) -> dict:
+    """The route's entry: validate `{limit}`, pick the items, label them on a background thread.
+
+    Returns {pending: [ids]} at once (409 while a run is going), because a buffered plugin-host
+    request would time out on up to 50 model calls; progress shows in `status()`.
+    """
+    limit = clean_limit(body, lb_settings.load()["classify_limit"])
+    if not _run_lock.acquire(blocking=False):
+        raise svc.ServiceError(409, "a classify run is already in progress")
+    try:
+        items = svc.unlabelled_items(home, limit)
+        _begin(items)
+        threading.Thread(target=_run_held, args=(home, items), name="logbuch-classify", daemon=True).start()
+    except BaseException:
+        _finish(None)
+        _run_lock.release()
+        raise
+    return {"pending": [item["id"] for item in items]}
+
+
+def _run_held(home: Path, items: list[dict]) -> None:
+    try:
+        _label(home, items, None, CALL_TIMEOUT, None, call_model)
+    except Exception:
+        log.exception("logbuch classify: background run failed")
+        _finish(None)
+    finally:
+        _run_lock.release()
+
+
+def status() -> dict:
+    """{running, pending, last, model, limit} for GET /sessions; last is the previous run's counts."""
+    settings = lb_settings.load()
+    with _progress_lock:
+        return {**_progress, "pending": list(_progress["pending"]),
+                "model": settings["classify_model"], "limit": min(settings["classify_limit"], MAX_LIMIT)}
+
+
+def _begin(items: list[dict]) -> None:
+    with _progress_lock:
+        _progress.update(running=True, pending=[item["id"] for item in items])
+
+
+def _done_one(session_id: str) -> None:
+    with _progress_lock:
+        _progress["pending"] = [p for p in _progress["pending"] if p != session_id]
+
+
+def _finish(counts: dict | None) -> None:
+    with _progress_lock:
+        _progress.update(running=False, pending=[],
+                         last={**counts, "finished_at": time.time()} if counts is not None else _progress["last"])
 
 
 def _classify_one(home: Path, item: dict, data: lb_data.Data, env: dict | None, timeout: float, call) -> dict:
@@ -266,12 +319,21 @@ def run(home: Path, limit: int, env: dict | None = None, timeout: float = CALL_T
     if not _run_lock.acquire(blocking=False):
         raise svc.ServiceError(409, "a classify run is already in progress")
     try:
-        data = lb_data.load(home)
         items = svc.unlabelled_items(home, limit)
-        counts = {"labelled": 0, "skipped": 0, "errors": 0}
+        _begin(items)
+        return _label(home, items, env, timeout, report, call)
+    finally:
+        _run_lock.release()
+
+
+def _label(home: Path, items: list[dict], env: dict | None, timeout: float, report: list | None, call) -> dict:
+    """Classify and store each item as its reply lands (the run lock is held by the caller)."""
+    counts = {"labelled": 0, "skipped": 0, "errors": 0}
+    try:
+        data = lb_data.load(home)
         with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
             futures = [pool.submit(_classify_one, home, item, data, env, timeout, call) for item in items]
-            for future in futures:
+            for future in as_completed(futures):
                 result = future.result()
                 if result["outcome"] == "parsed":
                     label = result["label"]
@@ -283,8 +345,9 @@ def run(home: Path, limit: int, env: dict | None = None, timeout: float = CALL_T
                         result["outcome"] = "skipped"
                 else:
                     counts["errors"] += 1
+                _done_one(result["id"])
                 if report is not None:
                     report.append(result)
-        return counts
     finally:
-        _run_lock.release()
+        _finish(counts)
+    return counts

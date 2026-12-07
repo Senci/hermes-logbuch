@@ -1,16 +1,17 @@
 // Rows are buttons that open the session through openSession, never a hermes:// URL; nothing writes chat text (S4).
+// The Label button is the one model call the desktop starts: POST /classify, which runs in the backend.
 import {
   Button, Checkbox, Codicon, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, EmptyState,
   ErrorState, host, Input, Loader, SearchField, SegmentedControl, Select, SelectContent, SelectItem, SelectTrigger,
   SelectValue, Tip, useValue
 } from '@hermes/plugin-sdk'
-import { createElement as h, Fragment, useMemo, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 
-import { exportDigest, openSession, putLabel, reveal, useCachedSessions, useSessions } from './data.js'
+import { exportDigest, openSession, putLabel, reveal, startClassify, useCachedSessions, useSessions } from './data.js'
 import {
-  badgeFor, badgeIndex, badgeStates, bucket, canSave, currentWeek, digestCount, draftFor, filterBase, filterItems,
-  fmtDate, fmtTime, groupItems, isLoose, nextSort, putBody, shiftWeek, stateCounts, stateOf, stateTip, summarize,
+  badgeFor, badgeIndex, badgeStates, bucket, canSave, classifyDone, classifyOf, currentWeek, digestCount, draftFor, filterBase, filterItems,
+  fmtDate, fmtTime, groupItems, isLoose, nextSort, putBody, rowMark, shiftWeek, stateCounts, stateOf, stateTip, summarize,
   summaryOf, valueOf
 } from './logic.js'
 import { HIDE_NOTE, PANE_ID, PATH, SORTS, STATES, SUMMARY_MAX, VALUES, VALUE_LABEL } from './model.js'
@@ -50,16 +51,17 @@ function RowMenu({ it }) {
         : null))
 }
 
-function Row({ it, wide }) {
+function Row({ it, wide, pending }) {
   const v = bucket(it)
   const text = summaryOf(it)
+  const mark = rowMark(it, pending)
   const open = () => openSession(it.id)
   return h('div', {
-    className: `lb-row v${v}`, 'data-id': it.id, role: 'button', tabIndex: 0, onClick: open,
+    className: `lb-row v${v}${mark ? ` ${mark}` : ''}`, 'data-id': it.id, 'data-mark': mark || undefined, role: 'button', tabIndex: 0, onClick: open,
     onKeyDown: e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open() } }
   },
   h('div', { className: 'lb-l1' },
-    h('span', { className: `lb-pri v${v}`, 'data-pri': it.label ? VALUE_LABEL[v] : '?', title: it.label ? undefined : 'Not labelled yet' },
+    h('span', { className: `lb-pri v${v}`, 'data-pri': it.label ? VALUE_LABEL[v] : '?', title: it.label ? undefined : mark === 'await' ? 'Being labelled' : 'Not labelled yet' },
       it.label ? VALUE_LABEL[v] : '?'),
     h(StateIcon, { state: stateOf(it), tip: stateTip(it) }),
     h('span', { className: 'lb-sum', title: text }, text),
@@ -75,7 +77,7 @@ function Row({ it, wide }) {
     wide ? h('code', { className: 'lb-id' }, it.id) : null))
 }
 
-function Group({ g, wide, collapsed }) {
+function Group({ g, wide, collapsed, pending }) {
   const closed = !!collapsed[g.key]
   const flip = () => setCollapsed(cur => {
     const next = { ...cur }
@@ -89,7 +91,7 @@ function Group({ g, wide, collapsed }) {
       h('span', { className: 'lb-gname' }, g.name),
       h('span', { className: 'lb-gmeta' },
         `${plural(g.items.length, 'session', 'sessions')}, ${g.p1} P1, ${g.commit_calls} commit calls, ${g.mr_calls} MR calls`)),
-    closed ? null : g.items.map(it => h(Row, { key: it.id, it, wide })))
+    closed ? null : g.items.map(it => h(Row, { key: it.id, it, wide, pending })))
 }
 
 function EditForm({ it, topics, start }) {
@@ -168,6 +170,37 @@ function DigestControl({ items }) {
         h(Codicon, { name: 'cloud-download' }), 'Digest')))
 }
 
+function ClassifyButton({ data }) {
+  const c = classifyOf(data)
+  const [busy, setBusy] = useState(false)
+  const was = useRef(c.running)
+  useEffect(() => {
+    if (was.current && !c.running && c.last) say(c.last.errors ? 'warning' : 'success', classifyDone(c.last))
+    was.current = c.running
+  }, [c.running])
+  if (!c.supported || (!c.running && !c.unlabelled)) return null
+  const n = Math.min(c.unlabelled, c.limit)
+  const run = async () => {
+    setBusy(true)
+    try {
+      const out = await startClassify()
+      const count = (out && out.pending && out.pending.length) || 0
+      if (!count) say('info', 'Logbuch: no session without a label')
+    } catch (e) {
+      fail('starting the labelling', e)
+    } finally {
+      setBusy(false)
+    }
+  }
+  const tip = c.running
+    ? `${plural(c.pending.size, 'session', 'sessions')} still waiting for ${c.model || 'the model'}`
+    : `Send the newest ${plural(n, 'unlabelled session', 'unlabelled sessions')} to ${c.model || 'the classify model'} (first prompt and last reply, redacted). Labels land one by one; manual labels are never overwritten.`
+  return h(Tip, { label: tip },
+    h(Button, { size: 'xs', variant: 'outline', disabled: busy || c.running, onClick: run, 'data-classify': c.running ? 'running' : String(n) },
+      h(Codicon, { name: c.running ? 'loading' : 'sparkle', spinning: c.running }),
+      c.running ? `Labelling ${c.pending.size}` : `Label ${n}`))
+}
+
 function FilterBars({ groups, counts }) {
   const f = useValue($filters)
   const sort = useValue($sort)
@@ -225,6 +258,7 @@ function Body({ q, wide }) {
   const shown = useMemo(() => (data ? filterItems(data.items, topics, f) : []), [data, f])
   const groups = useMemo(() => groupItems(shown, topics, sort), [shown, sort, data])
   const counts = useMemo(() => stateCounts(data ? filterBase(data.items, topics, f) : []), [data, f])
+  const pending = useMemo(() => classifyOf(data).pending, [data])
   const s = summarize(shown)
 
   if (error && !data) return h('div', { className: 'lb-scroll' }, h(Unreachable, { error, conn, profile }))
@@ -254,7 +288,7 @@ function Body({ q, wide }) {
             h('div', null,
               h(EmptyState, { title: 'No session matches these filters' }),
               h(Button, { size: 'xs', variant: 'outline', 'data-reset': '1', onClick: () => setFilters({ vals: { 3: true, 2: true, 1: true, 0: true }, loose: false, q: '', states: {} }) }, 'Show every session')))
-          : groups.map(g => h(Group, { key: g.key, g, wide, collapsed })),
+          : groups.map(g => h(Group, { key: g.key, g, wide, collapsed, pending })),
       wide && !empty
         ? h('div', { className: 'lb-legend' },
           'P1: production fix or colleague request delivered. P2: team enablement, or a decision on company systems. P3: indirect. none: personal. ' +
@@ -281,6 +315,7 @@ export function LogbuchPane() {
       h('span', { className: 'lb-title lb-grow' }, 'Logbuch'),
       h(Tip, { label: 'Open the full page' },
         h(Button, { size: 'xs', variant: 'ghost', 'data-open-page': '1', onClick: () => host.navigate(PATH) }, h(Codicon, { name: 'link-external' }), 'Page')),
+      h(ClassifyButton, { data: q.data }),
       h(Refresh, { q })),
     h(Body, { q, wide: false }),
     h('div', { className: 'lb-bar lb-foot', 'data-bar': 'digest' }, h(DigestControl, { items: (q.data && q.data.items) || [] })))
@@ -292,6 +327,7 @@ export function LogbuchPage() {
   return h('div', { className: 'lb wide', 'data-lb': 'page' },
     h('div', { className: 'lb-head' },
       h('span', { className: 'lb-title lb-grow' }, 'Sessions by business value'),
+      h(ClassifyButton, { data }),
       h(DigestControl, { items: (data && data.items) || [] }),
       h(Tip, { label: 'Show the Logbuch tab in the Files zone' },
         h(Button, { size: 'xs', variant: 'ghost', 'data-show-pane': '1', onClick: () => reveal(PANE_ID, PATH) }, h(Codicon, { name: 'layout-sidebar-right' }), 'Pane')),
