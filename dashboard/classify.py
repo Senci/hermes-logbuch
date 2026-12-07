@@ -7,6 +7,8 @@ withheld whole (placeholder WITHHELD, D53); every other text is redacted first a
 then cut to 400 chars. The text travels in a 0600 query file under $HERMES_HOME/logbuch/tmp/ (removed in a
 `finally`), never in argv. The reply must be strict JSON {topic, value, summary}; anything else is an
 error and stores nothing. Storage and precedence (manual > llm > rule) are `store_llm_label`.
+The desktop lists `--source tool` sessions in project lanes, so each call's session is deleted once its
+reply is read: the label lives in labels.db, the session holds nothing else.
 """
 
 from __future__ import annotations
@@ -201,11 +203,27 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
             raise
+        session_id = session_id_of(out, err)
+        drop_session(session_id, env)
         if proc.returncode != 0:
             raise RuntimeError(f"hermes exited {proc.returncode}")
-        return out, session_id_of(out, err)
+        return out, session_id
     finally:
         query_file.unlink(missing_ok=True)
+
+
+def drop_session(session_id: str | None, env: dict | None) -> None:
+    """Delete the classify call's own session (best effort, logged on failure)."""
+    if not session_id:
+        return
+    argv = ["hermes", "-p", lb_settings.load()["profile"], "sessions", "delete", "-y", session_id]
+    try:
+        done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        log.warning("logbuch classify: session %s not deleted", session_id, exc_info=True)
+        return
+    if done.returncode != 0:
+        log.warning("logbuch classify: session %s not deleted: %s", session_id, " ".join((done.stderr or "").split())[:150])
 
 
 def clean_limit(body, default: int) -> int:

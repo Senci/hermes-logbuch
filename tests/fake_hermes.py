@@ -3,6 +3,7 @@
 
 Appends two JSON lines to $FAKE_HERMES_LOG per call (event start with argv, the query file text and its
 modes; event end) and answers by the `MODE:<name>` marker found in the query text. Synthetic data only.
+`-p <profile> sessions delete -y <id>` appends {profile, session} to $FAKE_HERMES_LOG.deleted instead.
 """
 
 import json
@@ -36,6 +37,9 @@ def log(path, record):
 
 def main() -> int:
     args = sys.argv[1:]
+    if args[2:5] == ["sessions", "delete", "-y"] and len(args) == 6:
+        log(os.environ["FAKE_HERMES_LOG"] + ".deleted", {"profile": args[1], "session": args[5]})
+        return 0
     query_file = args[args.index("--query-file") + 1] if "--query-file" in args else None
     text = ""
     modes = {}

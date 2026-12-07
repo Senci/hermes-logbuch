@@ -472,6 +472,22 @@ class TestRun(ClassifyCase):
         self.assertEqual(argv[-2:], ["--source", "tool"])
         self.assertEqual(argv.count("--source"), 1)
 
+    def deleted(self) -> list[dict]:
+        path = Path(str(self.log) + ".deleted")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_each_call_deletes_its_own_session_after_the_reply(self):
+        support.use_settings(self, profile="work")
+        self.add_chain("U", "MODE:ok one")
+        _counts, report = self.run_classify()
+        self.assertEqual(self.deleted(), [{"profile": "work", "session": report["U"]["session_id"]}])
+
+    def test_a_failed_session_delete_still_stores_the_label(self):
+        self.add_chain("U", "MODE:ok one")
+        with mock.patch.object(classify.subprocess, "run", side_effect=OSError("gone")):
+            counts, _report = self.run_classify()
+        self.assertEqual(counts["labelled"], 1)
+
     def test_the_session_id_is_read_from_stderr_too(self):
         self.add_chain("U", "MODE:ok_stderr go")
         _counts, report = self.run_classify()
