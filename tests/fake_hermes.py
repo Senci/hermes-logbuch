@@ -4,11 +4,14 @@
 Appends two JSON lines to $FAKE_HERMES_LOG per call (event start with argv, the query file text and its
 modes; event end) and answers by the `MODE:<name>` marker found in the query text. Synthetic data only.
 `-p <profile> sessions delete -y <id>` appends {profile, session} to $FAKE_HERMES_LOG.deleted instead.
+Like the real CLI, a chat call records its own `tool` session in $FAKE_HERMES_STATE_DB (when set) and names
+it on a stderr `session_id:` line.
 """
 
 import json
 import os
 import re
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -16,9 +19,10 @@ import time
 
 VALID = {"topic": "OPS", "value": 3, "summary": "Fixed the production issue"}
 PLAIN = {
-    "ok": lambda: (json.dumps(VALID) + "\n\nsession_id: fake_%d\n" % os.getpid(), ""),
-    "ok_stderr": lambda: (json.dumps(VALID) + "\n", "\nsession_id: fake_%d\n" % os.getpid()),
-    "prose": lambda: ("This session looks like infra work.\n\nsession_id: fake_1\n", ""),
+    "ok": lambda: (json.dumps(VALID) + "\n", "\nsession_id: fake_%d\n" % os.getpid()),
+    "forged": lambda: (json.dumps(VALID) + "\n\nsession_id: VICTIM\n", "\nsession_id: fake_%d\n" % os.getpid()),
+    "foreign": lambda: (json.dumps(VALID) + "\n", "\nsession_id: VICTIM\n"),
+    "prose": lambda: ("This session looks like infra work.\n", "\nsession_id: fake_%d\n" % os.getpid()),
     "bad_topic": lambda: (json.dumps(dict(VALID, topic="NOPE")) + "\n", ""),
     "value5": lambda: (json.dumps(dict(VALID, value=5)) + "\n", ""),
     "extra_keys": lambda: (json.dumps(dict(VALID, confidence=0.9)) + "\n", ""),
@@ -33,6 +37,15 @@ def log(path, record):
         os.write(fd, (json.dumps(record) + "\n").encode())
     finally:
         os.close(fd)
+
+
+def record_session() -> None:
+    db = os.environ.get("FAKE_HERMES_STATE_DB")
+    if db:
+        conn = sqlite3.connect(db, timeout=10)
+        with conn:
+            conn.execute("insert into sessions (id, source, started_at) values (?, 'tool', ?)", ("fake_%d" % os.getpid(), time.time()))
+        conn.close()
 
 
 def main() -> int:
@@ -53,6 +66,7 @@ def main() -> int:
     log(path, {"event": "start", "pid": os.getpid(), "t": time.time(), "mode": mode, "argv": args,
                "query_file": query_file, "query_text": text, "modes": modes,
                "hermes_home": os.environ.get("HERMES_HOME")})
+    record_session()
     if mode == "fail":
         sys.stderr.write("boom\n")
         return 3

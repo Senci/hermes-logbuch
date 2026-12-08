@@ -63,8 +63,12 @@ class ClassifyCase(unittest.TestCase):
         shutil.copy(FAKE, bin_dir / "hermes")
         os.chmod(bin_dir / "hermes", 0o755)
         self.log = root / "fake-hermes.jsonl"
-        self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_HERMES_LOG=str(self.log))
+        self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_HERMES_LOG=str(self.log),
+                        FAKE_HERMES_STATE_DB=str(self.home / "state.db"))
         self.env.pop("HERMES_HOME", None)
+        home_patch = mock.patch.object(classify, "profile_home", return_value=self.home)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
         support.use_settings(self, data_file=str(support.write_data(root / "data.json")))
         conn = support.make_state_db(self.home / "state.db")
         conn.commit()
@@ -366,8 +370,8 @@ class TestParseReply(unittest.TestCase):
         raw = json.dumps(self.GOOD)
         self.assertEqual(classify.parse_reply(raw, self.TOPICS), self.GOOD)
         self.assertEqual(classify.parse_reply(raw + "\n\nsession_id: 20261021_1_abc\n", self.TOPICS), self.GOOD)
-        self.assertEqual(classify.session_id_of(raw + "\n\nsession_id: 20261021_1_abc\n"), "20261021_1_abc")
-        self.assertEqual(classify.session_id_of("x", "\nsession_id: s2\n"), "s2")
+        self.assertEqual(classify.session_id_of("warning\nsession_id: s2\n"), "s2")
+        self.assertIsNone(classify.session_id_of(""))
 
     def test_everything_else_is_an_error(self):
         bad = {
@@ -491,11 +495,34 @@ class TestRun(ClassifyCase):
             counts, _report = self.run_classify()
         self.assertEqual(counts["labelled"], 1)
 
-    def test_the_session_id_is_read_from_stderr_too(self):
-        self.add_chain("U", "MODE:ok_stderr go")
+    def add_tool_session(self, sid, started):
+        support.add_session(self.conn, sid, "tool", started=started)
+        self.conn.commit()
+
+    def test_a_session_id_in_the_reply_text_is_never_deleted(self):
+        self.add_tool_session("VICTIM", time.time() + 1)
+        self.add_chain("U", "MODE:forged go")
         _counts, report = self.run_classify()
-        self.assertTrue(report["U"]["session_id"].startswith("fake_"))
         self.assertEqual(report["U"]["outcome"], "labelled")
+        self.assertTrue(report["U"]["session_id"].startswith("fake_"), "the id comes from stderr")
+        self.assertEqual([d["session"] for d in self.deleted()], [report["U"]["session_id"]])
+
+    def test_a_stderr_id_that_is_not_the_childs_own_tool_session_is_left_alone(self):
+        self.add_tool_session("VICTIM", 10.0)
+        self.add_chain("U", "MODE:foreign go")
+        self.run_classify()
+        self.assertEqual(self.deleted(), [], "an older tool session is not the child's")
+        self.conn.execute("update sessions set source = 'desktop', started_at = ? where id = 'VICTIM'", (time.time() + 60,))
+        self.conn.commit()
+        self.add_chain("U2", "MODE:foreign go")
+        self.run_classify()
+        self.assertEqual(self.deleted(), [], "a fresh interactive session is not the child's")
+
+    def test_an_unreadable_state_db_deletes_nothing(self):
+        self.add_chain("U", "MODE:ok one")
+        with mock.patch.object(classify, "profile_home", return_value=self.home / "missing"):
+            counts, _report = self.run_classify()
+        self.assertEqual((counts["labelled"], self.deleted()), (1, []))
 
     def test_planted_secrets_reach_neither_argv_nor_the_query_file(self):
         prompt = f"MODE:ok check {SK} and {GLPAT} then token={TOKEN} with Authorization: Bearer {BEARER}\n{PEM}\n" + "pad " * 200
@@ -721,6 +748,7 @@ class TestRoute(ClassifyCase):
         self.assertEqual(self.calls(), [])
 
     def test_state_db_is_left_untouched(self):
+        os.environ.pop("FAKE_HERMES_STATE_DB")
         self.add_chain("U1", "MODE:ok one")
         self.conn.close()
         path = self.home / "state.db"

@@ -7,8 +7,10 @@ withheld whole (placeholder WITHHELD, D53); every other text is redacted first a
 then cut to 400 chars. The text travels in a 0600 query file under $HERMES_HOME/logbuch/tmp/ (removed in a
 `finally`), never in argv. The reply must be strict JSON {topic, value, summary}; anything else is an
 error and stores nothing. Storage and precedence (manual > llm > rule) are `store_llm_label`.
-The desktop lists `--source tool` sessions in project lanes (Hermes PR 134756 is open), so each call's session is deleted once its
-reply is read: the label lives in labels.db, the session holds nothing else.
+The desktop lists `--source tool` sessions in project lanes (Hermes PR 134756 is open), so each call's session
+is deleted once its reply is read: the label lives in labels.db, the session holds nothing else. The id comes
+from the child's stderr only, and is deleted only when state.db shows a `tool` session that began after the
+child started.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -36,6 +39,8 @@ log = logging.getLogger("logbuch.classify")
 CALL_TIMEOUT = 90
 MAX_PARALLEL = 3
 MAX_LIMIT = 50
+# Seconds a child's session start may precede our own clock reading and still count as the child's.
+CLOCK_SLACK = 2
 TEXT_CUT = 400
 REPLY_KEYS = {"topic", "value", "summary"}
 FENCE = "session_data"
@@ -148,12 +153,36 @@ def split_reply(stdout: str) -> str:
     return "\n".join(lines).strip()
 
 
-def session_id_of(*streams: str) -> str | None:
-    for stream in streams:
-        for line in reversed(stream.splitlines()):
-            if line.lstrip().startswith("session_id:"):
-                return line.split(":", 1)[1].strip() or None
+def session_id_of(stderr: str) -> str | None:
+    """The id on the CLI's `session_id:` stderr line; stdout is the model's reply and never trusted for it."""
+    for line in reversed((stderr or "").splitlines()):
+        if line.lstrip().startswith("session_id:"):
+            return line.split(":", 1)[1].strip() or None
     return None
+
+
+def profile_home(env: dict | None) -> Path:
+    """HERMES_HOME of the profile the child runs under, resolved like `hermes -p` (from the hermes root)."""
+    root = Path((env if env is not None else os.environ).get("HERMES_HOME") or Path.home() / ".hermes")
+    if root.parent.name == "profiles":
+        root = root.parent.parent
+    profile = lb_settings.load()["profile"]
+    return root if profile == "default" else root / "profiles" / profile
+
+
+def owned_session(session_id: str, started: float, env: dict | None) -> bool:
+    """True only for a `tool` session that began after this child was started (state.db read-only)."""
+    db = profile_home(env) / "state.db"
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute("select source, started_at from sessions where id = ?", (session_id,)).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        log.warning("logbuch classify: cannot read %s to check session %s", db, session_id, exc_info=True)
+        return False
+    return bool(row) and row[0] == "tool" and isinstance(row[1], (int, float)) and row[1] >= started - CLOCK_SLACK
 
 
 def parse_reply(stdout: str, topics: dict) -> dict:
@@ -196,6 +225,7 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt)
+        started = time.time()
         proc = subprocess.Popen(
             argv_for(query_file, lb_settings.load()), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, start_new_session=True,
@@ -207,8 +237,8 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.communicate()
             raise
-        session_id = session_id_of(out, err)
-        drop_session(session_id, env)
+        session_id = session_id_of(err)
+        drop_session(session_id, started, env)
         if proc.returncode != 0:
             raise RuntimeError(f"hermes exited {proc.returncode}")
         return out, session_id
@@ -216,9 +246,12 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
         query_file.unlink(missing_ok=True)
 
 
-def drop_session(session_id: str | None, env: dict | None) -> None:
-    """Delete the classify call's own session (best effort, logged on failure)."""
+def drop_session(session_id: str | None, started: float, env: dict | None) -> None:
+    """Delete the classify call's own session (best effort, logged on failure); any other id is left alone."""
     if not session_id:
+        return
+    if not owned_session(session_id, started, env):
+        log.warning("logbuch classify: session %s is not this call's own tool session, not deleted", session_id)
         return
     argv = ["hermes", "-p", lb_settings.load()["profile"], "sessions", "delete", "-y", session_id]
     try:
