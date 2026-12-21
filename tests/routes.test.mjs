@@ -83,6 +83,38 @@ test('late reads are rejected after a same-owner activation change', async () =>
   assert.notDeepEqual(data.useSessions().queryKey, q.queryKey)
 })
 
+for (const [transition, reactivate] of [
+  ['gateway activation', () => { epoch++ }],
+  ['focus A -> B -> A', () => {
+    state.focusedSessionOwner.set({ connectionId: 'owner-b', profile: 'work' })
+    state.focusedSessionOwner.set({ connectionId: 'owner-a', profile: 'work' })
+  }]
+]) {
+  test(`in-flight GETs do not coalesce across ${transition}`, async () => {
+    reset()
+    const inflight = new Map()
+    const finish = []
+    // Model Hermes v1 coalescing by backend owner and request URL.
+    rest = (url, { method = 'GET' } = {}) => {
+      assert.equal(method, 'GET')
+      const { connectionId, profile } = state.focusedSessionOwner.get()
+      const key = JSON.stringify([connectionId, profile, url])
+      if (!inflight.has(key)) {
+        inflight.set(key, new Promise(resolve => { finish.push(resolve) }).finally(() => inflight.delete(key)))
+      }
+      return inflight.get(key)
+    }
+
+    const old = assert.rejects(data.useSessions().queryFn(), /backend selection changed/)
+    reactivate()
+    const fresh = data.useSessions().queryFn()
+    const duplicate = data.useSessions().queryFn()
+    finish.forEach((resolve, i) => resolve({ items: [i === 0 ? 'old' : 'fresh'] }))
+    assert.deepEqual(await Promise.all([old, fresh, duplicate]), [undefined, { items: ['fresh'] }, { items: ['fresh'] }])
+    assert.equal(finish.length, 2)
+  })
+}
+
 test('a stale row cannot write or open a session on the newly selected source', async () => {
   reset()
   const { scope } = data.useSessions()

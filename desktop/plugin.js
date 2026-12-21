@@ -443,6 +443,9 @@ function useScope() {
 }
 async function scopedRest(scope, path, options) {
   guard(scope);
+  if ((options?.method ?? "GET") === "GET") {
+    path += `${path.includes("?") ? "&" : "?"}_lb_scope=${scope.epoch}.${scope.revision}`;
+  }
   try {
     return await scope.context.rest(path, options);
   } finally {

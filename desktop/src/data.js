@@ -32,6 +32,11 @@ function useScope() {
 
 async function scopedRest(scope, path, options) {
   guard(scope)
+  // Hermes v1 coalesces in-flight GETs by owner and URL. Separate retired
+  // scopes at the transport too, while keeping coalescing within one scope.
+  if ((options?.method ?? 'GET') === 'GET') {
+    path += `${path.includes('?') ? '&' : '?'}_lb_scope=${scope.epoch}.${scope.revision}`
+  }
   try {
     return await scope.context.rest(path, options)
   } finally {
