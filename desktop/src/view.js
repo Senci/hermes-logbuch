@@ -8,7 +8,7 @@ import {
 } from '@hermes/plugin-sdk'
 import { createElement as h, Fragment, useEffect, useMemo, useRef, useState } from 'react'
 
-import { exportDigest, openSession, putLabel, reveal, startClassify, useCachedSessions, useSessions } from './data.js'
+import { exportDigest, isCurrent, openSession, putLabel, reveal, startClassify, useCachedSessions, useCanExport, useSessions } from './data.js'
 import {
   badgeFor, badgeIndex, badgeStates, bucket, canSave, classifyDone, classifyOf, currentWeek, digestCount, draftFor, filterBase, filterItems,
   fmtDate, fmtTime, groupItems, isLoose, nextSort, putBody, rowMark, shiftWeek, stateCounts, stateOf, stateTip, summarize,
@@ -23,17 +23,20 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`
 const say = (kind, message) => host.notify({ kind, message })
 const fail = (what, e) => say('error', `Logbuch: ${what} failed: ${(e && e.message) || e}`)
 
-async function save(it, body) {
+async function save(it, body, scope) {
   try {
-    await putLabel(it.id, body)
+    await putLabel(it.id, body, scope)
   } catch (e) {
-    fail('saving the label', e)
+    if (isCurrent(scope)) fail('saving the label', e)
   }
 }
 
-function RowMenu({ it }) {
+function RowMenu({ it, scope }) {
   const labelled = !!it.label
-  const pickValue = v => (labelled ? save(it, { value: v }) : $editing.set({ id: it.id, value: v }))
+  const edit = value => {
+    if (isCurrent(scope)) $editing.set({ id: it.id, value, scope })
+  }
+  const pickValue = v => (labelled ? save(it, { value: v }, scope) : edit(v))
   return h(DropdownMenu, null,
     h(DropdownMenuTrigger, { asChild: true },
       h(Button, { size: 'icon-xs', variant: 'ghost', className: 'lb-menu', 'aria-label': 'Row actions', 'data-menu': it.id, onClick: stop },
@@ -43,19 +46,19 @@ function RowMenu({ it }) {
         h(DropdownMenuItem, { key: v, 'data-set-value': v, onSelect: () => pickValue(v) },
           valueOf(it) === v ? h(Codicon, { name: 'check' }) : h('span', { style: { display: 'inline-block', width: '1em' } }), `${label} (${name.toLowerCase()})`)),
       h(DropdownMenuSeparator, null),
-      h(DropdownMenuItem, { 'data-edit': '1', onSelect: () => $editing.set({ id: it.id }) },
+      h(DropdownMenuItem, { 'data-edit': '1', onSelect: () => edit() },
         h(Codicon, { name: 'edit' }), 'Edit topic and summary'),
       it.loose_end
-        ? h(DropdownMenuItem, { 'data-loose-toggle': '1', onSelect: () => save(it, { loose_end_done: !it.loose_end_done }) },
+        ? h(DropdownMenuItem, { 'data-loose-toggle': '1', onSelect: () => save(it, { loose_end_done: !it.loose_end_done }, scope) },
           h(Codicon, { name: it.loose_end_done ? 'circle-large-outline' : 'pass' }), it.loose_end_done ? 'Reopen loose end' : 'Mark loose end done')
         : null))
 }
 
-function Row({ it, wide, pending }) {
+function Row({ it, wide, pending, scope }) {
   const v = bucket(it)
   const text = summaryOf(it)
   const mark = rowMark(it, pending)
-  const open = () => openSession(it.id)
+  const open = () => openSession(it.id, scope)
   return h('div', {
     className: `lb-row v${v}${mark ? ` ${mark}` : ''}`, 'data-id': it.id, 'data-mark': mark || undefined, role: 'button', tabIndex: 0, onClick: open,
     onKeyDown: e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open() } }
@@ -65,7 +68,7 @@ function Row({ it, wide, pending }) {
       it.label ? VALUE_LABEL[v] : '?'),
     h(StateIcon, { state: stateOf(it), tip: stateTip(it) }),
     h('span', { className: 'lb-sum', title: text }, text),
-    h(RowMenu, { it })),
+    h(RowMenu, { it, scope })),
   wide ? h('div', { className: 'lb-l2' }, h('span', { className: 'lb-ttl', title: it.title }, it.title || '(untitled)')) : null,
   h('div', { className: 'lb-l2' },
     h('span', null, fmtDate(it.started_at)),
@@ -77,7 +80,7 @@ function Row({ it, wide, pending }) {
     wide ? h('code', { className: 'lb-id' }, it.id) : null))
 }
 
-function Group({ g, wide, collapsed, pending }) {
+function Group({ g, wide, collapsed, pending, scope }) {
   const closed = !!collapsed[g.key]
   const flip = () => setCollapsed(cur => {
     const next = { ...cur }
@@ -91,23 +94,29 @@ function Group({ g, wide, collapsed, pending }) {
       h('span', { className: 'lb-gname' }, g.name),
       h('span', { className: 'lb-gmeta' },
         `${plural(g.items.length, 'session', 'sessions')}, ${g.p1} P1, ${g.commit_calls} commit calls, ${g.mr_calls} MR calls`)),
-    closed ? null : g.items.map(it => h(Row, { key: it.id, it, wide, pending })))
+    closed ? null : g.items.map(it => h(Row, { key: it.id, it, wide, pending, scope })))
 }
 
-function EditForm({ it, topics, start }) {
-  const [d, setD] = useState(() => draftFor(it, start))
+function EditForm({ it, topics, editing }) {
+  const { scope } = editing
+  const [d, setD] = useState(() => draftFor(it, editing.value))
   const [busy, setBusy] = useState(false)
-  const close = () => $editing.set(null)
+  const close = () => {
+    if ($editing?.get() === editing) $editing.set(null)
+  }
   const submit = async () => {
+    if (!isCurrent(scope) || $editing.get() !== editing) return
     const body = putBody(it, d)
     if (!body) return close()
     setBusy(true)
     try {
-      await putLabel(it.id, body)
+      await putLabel(it.id, body, scope)
       close()
     } catch (e) {
-      fail('saving the label', e)
-      setBusy(false)
+      if (isCurrent(scope) && $editing.get() === editing) {
+        fail('saving the label', e)
+        setBusy(false)
+      }
     }
   }
   return h(Dialog, { open: true, onOpenChange: o => { if (!o) close() } },
@@ -140,21 +149,22 @@ function EditForm({ it, topics, start }) {
 
 function EditDialog({ items, topics }) {
   const editing = useValue($editing)
-  const it = editing && items.find(i => i.id === editing.id)
+  const it = editing && isCurrent(editing.scope) && items.find(i => i.id === editing.id)
   if (!it) return null
-  return h(EditForm, { key: `${it.id}:${editing.value ?? ''}`, it, topics, start: editing.value })
+  return h(EditForm, { key: `${it.id}:${editing.value ?? ''}`, it, topics, editing })
 }
 
-function DigestControl({ items }) {
+function DigestControl({ items, scope }) {
   const week = useValue($week)
+  const canExport = useCanExport(scope)
   const [busy, setBusy] = useState(false)
   const count = digestCount(items, week)
   const run = async () => {
     setBusy(true)
     try {
-      await exportDigest(week)
+      await exportDigest($week.get(), scope)
     } catch (e) {
-      fail('writing the digest', e)
+      if (isCurrent(scope)) fail('writing the digest', e)
     } finally {
       setBusy(false)
     }
@@ -165,17 +175,18 @@ function DigestControl({ items }) {
     h('code', { 'data-week-label': '1' }, week),
     h(Button, { size: 'icon-xs', variant: 'ghost', 'aria-label': 'Next week', 'data-week': 'next', disabled: week >= currentWeek(), onClick: () => $week.set(shiftWeek($week.get(), 1)) },
       h(Codicon, { name: 'chevron-right' })),
-    h(Tip, { label: `Save the ${plural(count, 'P1 or P2 session', 'P1 and P2 sessions')} of ${week} as a Markdown digest` },
-      h(Button, { size: 'xs', variant: 'outline', disabled: busy, onClick: run, 'data-digest-button': '1' },
+    h(Tip, { label: canExport ? `Save the ${plural(count, 'P1 or P2 session', 'P1 and P2 sessions')} of ${week} as a Markdown digest`
+      : scope.profile ? 'Switch the window to this backend before exporting its digest' : 'Select a session with a resolved backend to export a digest' },
+      h(Button, { size: 'xs', variant: 'outline', disabled: busy || !canExport, onClick: run, 'data-digest-button': '1' },
         h(Codicon, { name: 'cloud-download' }), 'Digest')))
 }
 
-function ClassifyButton({ data }) {
+function ClassifyButton({ data, scope }) {
   const c = classifyOf(data)
   const [busy, setBusy] = useState(false)
   const was = useRef(c.running)
   useEffect(() => {
-    if (was.current && !c.running && c.last) say(c.last.errors ? 'warning' : 'success', classifyDone(c.last))
+    if (was.current && !c.running && c.last && isCurrent(scope)) say(c.last.errors ? 'warning' : 'success', classifyDone(c.last))
     was.current = c.running
   }, [c.running])
   if (!c.supported || (!c.running && !c.unlabelled)) return null
@@ -183,11 +194,11 @@ function ClassifyButton({ data }) {
   const run = async () => {
     setBusy(true)
     try {
-      const out = await startClassify()
+      const out = await startClassify(scope)
       const count = (out && out.pending && out.pending.length) || 0
-      if (!count) say('info', 'Logbuch: no session without a label')
+      if (!count && isCurrent(scope)) say('info', 'Logbuch: no session without a label')
     } catch (e) {
-      fail('starting the labelling', e)
+      if (isCurrent(scope)) fail('starting the labelling', e)
     } finally {
       setBusy(false)
     }
@@ -250,7 +261,7 @@ function Unreachable({ error, conn, profile }) {
 }
 
 function Body({ q, wide }) {
-  const { data, error, isLoading, conn, profile } = q
+  const { data, error, isLoading, conn, profile, scope } = q
   const f = useValue($filters)
   const sort = useValue($sort)
   const collapsed = useValue($collapsed)
@@ -261,6 +272,9 @@ function Body({ q, wide }) {
   const pending = useMemo(() => classifyOf(data).pending, [data])
   const s = summarize(shown)
 
+  if (!profile) return h('div', { className: 'lb-empty' }, h(EmptyState, {
+    title: 'No Logbuch backend selected', description: 'Select a session with a resolved backend.'
+  }))
   if (error && !data) return h('div', { className: 'lb-scroll' }, h(Unreachable, { error, conn, profile }))
   if (isLoading || !data) return h('div', { className: 'lb-empty' }, h(Loader, null))
 
@@ -288,7 +302,7 @@ function Body({ q, wide }) {
             h('div', null,
               h(EmptyState, { title: 'No session matches these filters' }),
               h(Button, { size: 'xs', variant: 'outline', 'data-reset': '1', onClick: () => setFilters({ vals: { 3: true, 2: true, 1: true, 0: true }, loose: false, q: '', states: {} }) }, 'Show every session')))
-          : groups.map(g => h(Group, { key: g.key, g, wide, collapsed, pending })),
+          : groups.map(g => h(Group, { key: g.key, g, wide, collapsed, pending, scope })),
       wide && !empty
         ? h('div', { className: 'lb-legend' },
           'P1: production fix or colleague request delivered. P2: team enablement, or a decision on company systems. P3: indirect. none: personal. ' +
@@ -304,31 +318,33 @@ function Body({ q, wide }) {
 
 function Refresh({ q }) {
   return h(Tip, { label: 'Refresh now' },
-    h(Button, { size: 'icon-xs', variant: 'ghost', 'aria-label': 'Refresh', 'data-refresh': '1', disabled: q.isFetching, onClick: () => void q.refetch() },
+    h(Button, { size: 'icon-xs', variant: 'ghost', 'aria-label': 'Refresh', 'data-refresh': '1', disabled: !q.profile || q.isFetching,
+      onClick: () => { if (isCurrent(q.scope)) void q.refetch() } },
       h(Codicon, { name: 'refresh', spinning: q.isFetching })))
 }
 
 export function LogbuchPane() {
   const q = useSessions()
-  return h('div', { className: 'lb pane', 'data-lb': 'pane' },
+  const data = q.profile ? q.data : undefined
+  return h('div', { key: `${q.scope.epoch}:${q.scope.revision}`, className: 'lb pane', 'data-lb': 'pane' },
     h('div', { className: 'lb-head' },
       h('span', { className: 'lb-title lb-grow' }, 'Logbuch'),
       h(Tip, { label: 'Open the full page' },
         h(Button, { size: 'xs', variant: 'ghost', 'data-open-page': '1', onClick: () => host.navigate(PATH) }, h(Codicon, { name: 'link-external' }), 'Page')),
-      h(ClassifyButton, { data: q.data }),
+      h(ClassifyButton, { data, scope: q.scope }),
       h(Refresh, { q })),
     h(Body, { q, wide: false }),
-    h('div', { className: 'lb-bar lb-foot', 'data-bar': 'digest' }, h(DigestControl, { items: (q.data && q.data.items) || [] })))
+    h('div', { className: 'lb-bar lb-foot', 'data-bar': 'digest' }, h(DigestControl, { items: data?.items || [], scope: q.scope })))
 }
 
 export function LogbuchPage() {
   const q = useSessions()
-  const data = q.data
-  return h('div', { className: 'lb wide', 'data-lb': 'page' },
+  const data = q.profile ? q.data : undefined
+  return h('div', { key: `${q.scope.epoch}:${q.scope.revision}`, className: 'lb wide', 'data-lb': 'page' },
     h('div', { className: 'lb-head' },
       h('span', { className: 'lb-title lb-grow' }, 'Sessions by business value'),
-      h(ClassifyButton, { data }),
-      h(DigestControl, { items: (data && data.items) || [] }),
+      h(ClassifyButton, { data, scope: q.scope }),
+      h(DigestControl, { items: data?.items || [], scope: q.scope }),
       h(Tip, { label: 'Show the Logbuch tab in the Files zone' },
         h(Button, { size: 'xs', variant: 'ghost', 'data-show-pane': '1', onClick: () => reveal(PANE_ID, PATH) }, h(Codicon, { name: 'layout-sidebar-right' }), 'Pane')),
       h(Refresh, { q })),
@@ -339,9 +355,9 @@ export function LogbuchPage() {
     h(Body, { q, wide: true }))
 }
 
-// Reads the pane's cache entry: P1 and P2 get a pill, every other row and every unknown id gets null.
+// Only the focused row can use its owner's cache; other rows have no owner in the slot props.
 export function RowBadge({ sessionId }) {
-  const data = useCachedSessions()
+  const data = useCachedSessions(sessionId)
   const index = useMemo(() => badgeIndex(data && data.items), [data])
   const states = useMemo(() => badgeStates(data && data.items), [data])
   const label = badgeFor(index, sessionId)

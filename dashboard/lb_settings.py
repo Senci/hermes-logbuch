@@ -17,7 +17,7 @@ SCHEMA: dict[str, tuple[str, Any]] = {
     "data_file": ("string", ""),
     "classify_model": ("string", "claude-haiku-5-5"),
     "provider": ("string", "anthropic"),
-    "profile": ("string", "default"),
+    "profile": ("string", ""),
     "classify_limit": ("integer", 20),
 }
 

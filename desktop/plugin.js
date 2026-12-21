@@ -112,18 +112,7 @@ var CSS = `
 `;
 
 // desktop/src/data.js
-import { captureGatewayFileDownload, host as host2, queryClient as queryClient2, useQuery as useQuery2 } from "@hermes/plugin-sdk";
-
-// .build/node_modules/hermes-plugin-ui-kit/src/live.js
-import { atom, host, queryClient, useQuery, useValue } from "@hermes/plugin-sdk";
-var POLL_FLOOR_MS = 15e3;
-var LIVE_SAFETY_MS = 6e4;
-function useBackend() {
-  return { conn: useValue(host.state.connectionId) ?? "", profile: useValue(host.state.profile) ?? "" };
-}
-function useLiveQuery({ live = false, pollMs = POLL_FLOOR_MS, liveMs = LIVE_SAFETY_MS, ...query2 }) {
-  return useQuery({ ...query2, refetchInterval: live ? liveMs : pollMs });
-}
+import { captureGatewayFileDownload, gatewayActivationEpoch, host as host2, queryClient, useGatewayActivationEpoch, useQuery, useValue } from "@hermes/plugin-sdk";
 
 // desktop/src/model.js
 var ID = "logbuch";
@@ -378,24 +367,50 @@ function putBody(it, d) {
 }
 
 // desktop/src/state.js
-import { atom as atom2 } from "@hermes/plugin-sdk";
+import { atom, host } from "@hermes/plugin-sdk";
 var api = null;
 var $filters = null;
 var $sort = null;
 var $collapsed = null;
 var $week = null;
 var $editing = null;
+var $focusRevision = null;
+var revision = 0;
+var stopWatching = () => {
+};
+var restOwner = (owner, ambient) => owner?.profile ? { conn: owner.connectionId || ambient || "", profile: owner.profile } : null;
 function bind(ctx) {
+  stopWatching();
   api = ctx;
-  $filters = atom2(normalizeFilters(ctx.storage.get(STORE.filters, null)));
-  $sort = atom2(normalizeSort(ctx.storage.get(STORE.sort, null)));
-  $collapsed = atom2(normalizeCollapsed(ctx.storage.get(STORE.collapsed, null)));
-  $week = atom2(currentWeek());
-  $editing = atom2(null);
+  $filters = atom(normalizeFilters(ctx.storage.get(STORE.filters, null)));
+  $sort = atom(normalizeSort(ctx.storage.get(STORE.sort, null)));
+  $collapsed = atom(normalizeCollapsed(ctx.storage.get(STORE.collapsed, null)));
+  $week = atom(currentWeek());
+  $editing = atom(null);
+  $focusRevision = atom(++revision);
+  const { focusedSessionOwner, connectionId } = host.state;
+  const readOwner = () => restOwner(focusedSessionOwner.get(), connectionId.get());
+  let previous = readOwner();
+  const watch = () => {
+    const next = readOwner();
+    if (previous?.conn === next?.conn && previous?.profile === next?.profile) return;
+    previous = next;
+    $focusRevision.set(++revision);
+    $editing.set(null);
+  };
+  const stopOwner = focusedSessionOwner.listen(watch);
+  const stopConnection = connectionId.listen(watch);
+  stopWatching = () => {
+    stopOwner();
+    stopConnection();
+  };
 }
 function unbind() {
+  stopWatching();
+  stopWatching = () => {
+  };
   api = null;
-  $filters = $sort = $collapsed = $week = $editing = null;
+  $filters = $sort = $collapsed = $week = $editing = $focusRevision = null;
 }
 var persist = (a, key, next) => {
   const v = typeof next === "function" ? next(a.get()) : next;
@@ -407,46 +422,102 @@ var setSort = (next) => persist($sort, STORE.sort, next);
 var setCollapsed = (next) => persist($collapsed, STORE.collapsed, next);
 
 // desktop/src/data.js
-var scopeKey = (conn, profile) => [ID, conn, profile];
-var sessionsKey = (conn, profile) => [...scopeKey(conn, profile), "sessions"];
-var fetchSessions = () => api ? api.rest("/sessions") : Promise.reject(new Error("logbuch not loaded"));
+var sessionsKey = ({ conn, profile, epoch, revision: revision2 }) => [ID, conn, profile, epoch, revision2, "sessions"];
+var sameOwner = (a, b) => !!a && !!b && a.conn === b.conn && a.profile === b.profile;
+function isCurrent(scope) {
+  const { focusedSessionOwner, connectionId } = host2.state;
+  return !!api && scope?.context === api && !!scope.profile && scope.epoch === gatewayActivationEpoch() && scope.revision === $focusRevision.get() && sameOwner(scope, restOwner(focusedSessionOwner.get(), connectionId.get()));
+}
+var StaleScope = class extends Error {
+};
+function guard(scope) {
+  if (!isCurrent(scope)) throw new StaleScope("The Logbuch backend selection changed or is unresolved");
+}
+function useScope() {
+  const { focusedSessionOwner, connectionId } = host2.state;
+  const owner = useValue(focusedSessionOwner);
+  const ambient = useValue(connectionId);
+  const epoch = useGatewayActivationEpoch();
+  const revision2 = useValue($focusRevision);
+  return { ...restOwner(owner, ambient), epoch, revision: revision2, context: api };
+}
+async function scopedRest(scope, path, options) {
+  guard(scope);
+  if ((options?.method ?? "GET") === "GET") {
+    path += `${path.includes("?") ? "&" : "?"}_lb_scope=${scope.epoch}.${scope.revision}`;
+  }
+  try {
+    return await scope.context.rest(path, options);
+  } finally {
+    guard(scope);
+  }
+}
 function useSessions() {
-  const { conn, profile } = useBackend();
-  const q = useLiveQuery({
-    queryKey: sessionsKey(conn, profile),
-    queryFn: fetchSessions,
-    placeholderData: (prev, prevQuery) => prevQuery && prevQuery.queryKey[1] === conn && prevQuery.queryKey[2] === profile ? prev : void 0,
-    pollMs: (query2) => classifyPollMs(query2.state.data),
-    staleTime: STALE_MS
+  const scope = useScope();
+  const queryKey = sessionsKey(scope);
+  const q = useQuery({
+    queryKey,
+    queryFn: () => scopedRest(scope, "/sessions"),
+    enabled: !!scope.profile,
+    refetchInterval: (query2) => classifyPollMs(query2.state.data),
+    staleTime: STALE_MS,
+    retry: (count, error) => !(error instanceof StaleScope) && count < 2
   });
-  return { ...q, conn, profile };
+  return { ...q, queryKey, scope, conn: scope.conn, profile: scope.profile };
 }
-function useCachedSessions() {
-  const { conn, profile } = useBackend();
-  return useQuery2({ queryKey: sessionsKey(conn, profile), queryFn: fetchSessions, enabled: false, staleTime: Infinity }).data;
+function useCachedSessions(sessionId) {
+  const scope = useScope();
+  const focused = useValue(host2.state.focusedStoredSessionId);
+  const { data } = useQuery({ queryKey: sessionsKey(scope), enabled: false, staleTime: Infinity });
+  return scope.profile && focused === sessionId ? data : void 0;
 }
-async function putLabel(id, body) {
-  const key = sessionsKey(host2.state.connectionId.get() ?? "", host2.state.profile.get() ?? "");
-  const item = await api.rest(`/labels/${encodeURIComponent(id)}`, { method: "PUT", body });
-  queryClient2.setQueryData(key, (old) => old ? { ...old, items: old.items.map((i) => i.id === item.id ? item : i) } : old);
-  await queryClient2.invalidateQueries({ queryKey: key.slice(0, 3) });
+async function putLabel(id, body, scope) {
+  const item = await scopedRest(scope, `/labels/${encodeURIComponent(id)}`, { method: "PUT", body });
+  const queryKey = sessionsKey(scope);
+  await queryClient.cancelQueries({ queryKey, exact: true });
+  guard(scope);
+  queryClient.setQueryData(queryKey, (old) => old ? { ...old, items: old.items.map((i) => i.id === item.id ? item : i) } : old);
+  void queryClient.invalidateQueries({ queryKey, exact: true });
   return item;
 }
-async function startClassify() {
-  const key = sessionsKey(host2.state.connectionId.get() ?? "", host2.state.profile.get() ?? "");
-  const out = await api.rest("/classify", { method: "POST", body: {} });
-  await queryClient2.invalidateQueries({ queryKey: key.slice(0, 3) });
+async function startClassify(scope) {
+  const out = await scopedRest(scope, "/classify", { method: "POST", body: {} });
+  guard(scope);
+  void queryClient.invalidateQueries({ queryKey: sessionsKey(scope), exact: true });
   return out;
 }
-async function exportDigest(week) {
+var sameAsWindow = (scope, conn, profile) => !!scope?.profile && scope.profile === profile && scope.conn === (conn || "");
+function useCanExport(scope) {
+  const conn = useValue(host2.state.connectionId);
+  const profile = useValue(host2.state.gatewayProfile);
+  return sameAsWindow(scope, conn, profile);
+}
+async function exportDigest(week, scope) {
+  guard(scope);
+  if (!sameAsWindow(scope, host2.state.connectionId.get(), host2.state.gatewayProfile.get())) {
+    throw new Error("Switch the window to this backend before exporting its digest");
+  }
   const save2 = captureGatewayFileDownload();
-  const out = await api.rest("/digest/file", { method: "POST", body: { week } });
+  const out = await scopedRest(scope, "/digest/file", { method: "POST", body: { week } });
   if (!out || typeof out.path !== "string" || typeof out.name !== "string") throw new Error("digest answer has no path and name");
+  guard(scope);
   await save2(out.path, out.name);
+  guard(scope);
   return out;
 }
-function openSession(id) {
-  void host2.openSession(id);
+async function openSession(id, scope) {
+  if (!isCurrent(scope)) return;
+  let route;
+  try {
+    route = (await host2.profileRoutes(scope.conn || void 0)).find((r) => r.connectionId === scope.conn && r.profile === scope.profile);
+  } catch {
+    return;
+  }
+  if (!isCurrent(scope)) return;
+  if (route) return host2.openSession(id, { route });
+  if (sameAsWindow(scope, host2.state.connectionId.get(), host2.state.gatewayProfile.get())) {
+    return host2.openSession(id, { profile: scope.profile });
+  }
 }
 function reveal(paneId, path) {
   if (typeof host2.revealPane === "function") host2.revealPane(paneId);
@@ -567,16 +638,19 @@ var stop = (e) => e.stopPropagation();
 var plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 var say = (kind, message) => host3.notify({ kind, message });
 var fail = (what, e) => say("error", `Logbuch: ${what} failed: ${e && e.message || e}`);
-async function save(it, body) {
+async function save(it, body, scope) {
   try {
-    await putLabel(it.id, body);
+    await putLabel(it.id, body, scope);
   } catch (e) {
-    fail("saving the label", e);
+    if (isCurrent(scope)) fail("saving the label", e);
   }
 }
-function RowMenu({ it }) {
+function RowMenu({ it, scope }) {
   const labelled = !!it.label;
-  const pickValue = (v) => labelled ? save(it, { value: v }) : $editing.set({ id: it.id, value: v });
+  const edit = (value) => {
+    if (isCurrent(scope)) $editing.set({ id: it.id, value, scope });
+  };
+  const pickValue = (v) => labelled ? save(it, { value: v }, scope) : edit(v);
   return h2(
     DropdownMenu,
     null,
@@ -601,24 +675,24 @@ function RowMenu({ it }) {
       h2(DropdownMenuSeparator, null),
       h2(
         DropdownMenuItem,
-        { "data-edit": "1", onSelect: () => $editing.set({ id: it.id }) },
+        { "data-edit": "1", onSelect: () => edit() },
         h2(Codicon, { name: "edit" }),
         "Edit topic and summary"
       ),
       it.loose_end ? h2(
         DropdownMenuItem,
-        { "data-loose-toggle": "1", onSelect: () => save(it, { loose_end_done: !it.loose_end_done }) },
+        { "data-loose-toggle": "1", onSelect: () => save(it, { loose_end_done: !it.loose_end_done }, scope) },
         h2(Codicon, { name: it.loose_end_done ? "circle-large-outline" : "pass" }),
         it.loose_end_done ? "Reopen loose end" : "Mark loose end done"
       ) : null
     )
   );
 }
-function Row({ it, wide, pending }) {
+function Row({ it, wide, pending, scope }) {
   const v = bucket(it);
   const text = summaryOf(it);
   const mark = rowMark(it, pending);
-  const open = () => openSession(it.id);
+  const open = () => openSession(it.id, scope);
   return h2(
     "div",
     {
@@ -645,7 +719,7 @@ function Row({ it, wide, pending }) {
       ),
       h2(StateIcon, { state: stateOf(it), tip: stateTip(it) }),
       h2("span", { className: "lb-sum", title: text }, text),
-      h2(RowMenu, { it })
+      h2(RowMenu, { it, scope })
     ),
     wide ? h2("div", { className: "lb-l2" }, h2("span", { className: "lb-ttl", title: it.title }, it.title || "(untitled)")) : null,
     h2(
@@ -661,7 +735,7 @@ function Row({ it, wide, pending }) {
     )
   );
 }
-function Group({ g, wide, collapsed, pending }) {
+function Group({ g, wide, collapsed, pending, scope }) {
   const closed = !!collapsed[g.key];
   const flip = () => setCollapsed((cur) => {
     const next = { ...cur };
@@ -683,23 +757,29 @@ function Group({ g, wide, collapsed, pending }) {
         `${plural(g.items.length, "session", "sessions")}, ${g.p1} P1, ${g.commit_calls} commit calls, ${g.mr_calls} MR calls`
       )
     ),
-    closed ? null : g.items.map((it) => h2(Row, { key: it.id, it, wide, pending }))
+    closed ? null : g.items.map((it) => h2(Row, { key: it.id, it, wide, pending, scope }))
   );
 }
-function EditForm({ it, topics, start }) {
-  const [d, setD] = useState(() => draftFor(it, start));
+function EditForm({ it, topics, editing }) {
+  const { scope } = editing;
+  const [d, setD] = useState(() => draftFor(it, editing.value));
   const [busy, setBusy] = useState(false);
-  const close = () => $editing.set(null);
+  const close = () => {
+    if ($editing?.get() === editing) $editing.set(null);
+  };
   const submit = async () => {
+    if (!isCurrent(scope) || $editing.get() !== editing) return;
     const body = putBody(it, d);
     if (!body) return close();
     setBusy(true);
     try {
-      await putLabel(it.id, body);
+      await putLabel(it.id, body, scope);
       close();
     } catch (e) {
-      fail("saving the label", e);
-      setBusy(false);
+      if (isCurrent(scope) && $editing.get() === editing) {
+        fail("saving the label", e);
+        setBusy(false);
+      }
     }
   };
   return h2(
@@ -764,20 +844,21 @@ function EditForm({ it, topics, start }) {
 }
 function EditDialog({ items, topics }) {
   const editing = useValue2($editing);
-  const it = editing && items.find((i) => i.id === editing.id);
+  const it = editing && isCurrent(editing.scope) && items.find((i) => i.id === editing.id);
   if (!it) return null;
-  return h2(EditForm, { key: `${it.id}:${editing.value ?? ""}`, it, topics, start: editing.value });
+  return h2(EditForm, { key: `${it.id}:${editing.value ?? ""}`, it, topics, editing });
 }
-function DigestControl({ items }) {
+function DigestControl({ items, scope }) {
   const week = useValue2($week);
+  const canExport = useCanExport(scope);
   const [busy, setBusy] = useState(false);
   const count = digestCount(items, week);
   const run = async () => {
     setBusy(true);
     try {
-      await exportDigest(week);
+      await exportDigest($week.get(), scope);
     } catch (e) {
-      fail("writing the digest", e);
+      if (isCurrent(scope)) fail("writing the digest", e);
     } finally {
       setBusy(false);
     }
@@ -798,22 +879,22 @@ function DigestControl({ items }) {
     ),
     h2(
       Tip2,
-      { label: `Save the ${plural(count, "P1 or P2 session", "P1 and P2 sessions")} of ${week} as a Markdown digest` },
+      { label: canExport ? `Save the ${plural(count, "P1 or P2 session", "P1 and P2 sessions")} of ${week} as a Markdown digest` : scope.profile ? "Switch the window to this backend before exporting its digest" : "Select a session with a resolved backend to export a digest" },
       h2(
         Button,
-        { size: "xs", variant: "outline", disabled: busy, onClick: run, "data-digest-button": "1" },
+        { size: "xs", variant: "outline", disabled: busy || !canExport, onClick: run, "data-digest-button": "1" },
         h2(Codicon, { name: "cloud-download" }),
         "Digest"
       )
     )
   );
 }
-function ClassifyButton({ data }) {
+function ClassifyButton({ data, scope }) {
   const c = classifyOf(data);
   const [busy, setBusy] = useState(false);
   const was = useRef(c.running);
   useEffect(() => {
-    if (was.current && !c.running && c.last) say(c.last.errors ? "warning" : "success", classifyDone(c.last));
+    if (was.current && !c.running && c.last && isCurrent(scope)) say(c.last.errors ? "warning" : "success", classifyDone(c.last));
     was.current = c.running;
   }, [c.running]);
   if (!c.supported || !c.running && !c.unlabelled) return null;
@@ -821,11 +902,11 @@ function ClassifyButton({ data }) {
   const run = async () => {
     setBusy(true);
     try {
-      const out = await startClassify();
+      const out = await startClassify(scope);
       const count = out && out.pending && out.pending.length || 0;
-      if (!count) say("info", "Logbuch: no session without a label");
+      if (!count && isCurrent(scope)) say("info", "Logbuch: no session without a label");
     } catch (e) {
-      fail("starting the labelling", e);
+      if (isCurrent(scope)) fail("starting the labelling", e);
     } finally {
       setBusy(false);
     }
@@ -923,7 +1004,7 @@ function Unreachable({ error, conn, profile }) {
   return h2(ErrorState, { title: `Logbuch backend unreachable (${where})`, description: `${error && error.message || error}.${hint}` });
 }
 function Body({ q, wide }) {
-  const { data, error, isLoading, conn, profile } = q;
+  const { data, error, isLoading, conn, profile, scope } = q;
   const f = useValue2($filters);
   const sort = useValue2($sort);
   const collapsed = useValue2($collapsed);
@@ -933,6 +1014,10 @@ function Body({ q, wide }) {
   const counts = useMemo(() => stateCounts(data ? filterBase(data.items, topics, f) : []), [data, f]);
   const pending = useMemo(() => classifyOf(data).pending, [data]);
   const s = summarize(shown);
+  if (!profile) return h2("div", { className: "lb-empty" }, h2(EmptyState, {
+    title: "No Logbuch backend selected",
+    description: "Select a session with a resolved backend."
+  }));
   if (error && !data) return h2("div", { className: "lb-scroll" }, h2(Unreachable, { error, conn, profile }));
   if (isLoading || !data) return h2("div", { className: "lb-empty" }, h2(Loader, null));
   const empty = !data.items.length;
@@ -973,7 +1058,7 @@ function Body({ q, wide }) {
           h2(EmptyState, { title: "No session matches these filters" }),
           h2(Button, { size: "xs", variant: "outline", "data-reset": "1", onClick: () => setFilters({ vals: { 3: true, 2: true, 1: true, 0: true }, loose: false, q: "", states: {} }) }, "Show every session")
         )
-      ) : groups.map((g) => h2(Group, { key: g.key, g, wide, collapsed, pending })),
+      ) : groups.map((g) => h2(Group, { key: g.key, g, wide, collapsed, pending, scope })),
       wide && !empty ? h2(
         "div",
         { className: "lb-legend" },
@@ -994,16 +1079,26 @@ function Refresh({ q }) {
     { label: "Refresh now" },
     h2(
       Button,
-      { size: "icon-xs", variant: "ghost", "aria-label": "Refresh", "data-refresh": "1", disabled: q.isFetching, onClick: () => void q.refetch() },
+      {
+        size: "icon-xs",
+        variant: "ghost",
+        "aria-label": "Refresh",
+        "data-refresh": "1",
+        disabled: !q.profile || q.isFetching,
+        onClick: () => {
+          if (isCurrent(q.scope)) void q.refetch();
+        }
+      },
       h2(Codicon, { name: "refresh", spinning: q.isFetching })
     )
   );
 }
 function LogbuchPane() {
   const q = useSessions();
+  const data = q.profile ? q.data : void 0;
   return h2(
     "div",
-    { className: "lb pane", "data-lb": "pane" },
+    { key: `${q.scope.epoch}:${q.scope.revision}`, className: "lb pane", "data-lb": "pane" },
     h2(
       "div",
       { className: "lb-head" },
@@ -1013,25 +1108,25 @@ function LogbuchPane() {
         { label: "Open the full page" },
         h2(Button, { size: "xs", variant: "ghost", "data-open-page": "1", onClick: () => host3.navigate(PATH) }, h2(Codicon, { name: "link-external" }), "Page")
       ),
-      h2(ClassifyButton, { data: q.data }),
+      h2(ClassifyButton, { data, scope: q.scope }),
       h2(Refresh, { q })
     ),
     h2(Body, { q, wide: false }),
-    h2("div", { className: "lb-bar lb-foot", "data-bar": "digest" }, h2(DigestControl, { items: q.data && q.data.items || [] }))
+    h2("div", { className: "lb-bar lb-foot", "data-bar": "digest" }, h2(DigestControl, { items: data?.items || [], scope: q.scope }))
   );
 }
 function LogbuchPage() {
   const q = useSessions();
-  const data = q.data;
+  const data = q.profile ? q.data : void 0;
   return h2(
     "div",
-    { className: "lb wide", "data-lb": "page" },
+    { key: `${q.scope.epoch}:${q.scope.revision}`, className: "lb wide", "data-lb": "page" },
     h2(
       "div",
       { className: "lb-head" },
       h2("span", { className: "lb-title lb-grow" }, "Sessions by business value"),
-      h2(ClassifyButton, { data }),
-      h2(DigestControl, { items: data && data.items || [] }),
+      h2(ClassifyButton, { data, scope: q.scope }),
+      h2(DigestControl, { items: data?.items || [], scope: q.scope }),
       h2(
         Tip2,
         { label: "Show the Logbuch tab in the Files zone" },
@@ -1048,7 +1143,7 @@ function LogbuchPage() {
   );
 }
 function RowBadge({ sessionId }) {
-  const data = useCachedSessions();
+  const data = useCachedSessions(sessionId);
   const index = useMemo(() => badgeIndex(data && data.items), [data]);
   const states = useMemo(() => badgeStates(data && data.items), [data]);
   const label = badgeFor(index, sessionId);

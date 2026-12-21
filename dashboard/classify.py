@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from pathlib import Path
 
 import lb_data
@@ -161,20 +162,35 @@ def session_id_of(stderr: str) -> str | None:
     return None
 
 
-def profile_home(env: dict | None) -> Path:
-    """HERMES_HOME of the profile the child runs under, resolved like `hermes -p` (from the hermes root)."""
-    root = Path((env if env is not None else os.environ).get("HERMES_HOME") or Path.home() / ".hermes")
-    if root.parent.name == "profiles":
-        root = root.parent.parent
-    profile = lb_settings.load()["profile"]
-    return root if profile == "default" else root / "profiles" / profile
+def _owner_home(home: Path) -> Path:
+    # Match the CLI's treatment of `..` without erasing a named-profile symlink.
+    path = home.absolute()
+    if os.pardir not in path.parts:
+        return path
+    result = Path(path.anchor)
+    for part in path.parts[1:]:
+        result = result.resolve().parent if part == os.pardir else result / part
+    return result
 
 
-def owned_session(session_id: str, started: float, env: dict | None) -> bool:
+def owner_settings(home: Path) -> dict:
+    """Inherit the transcript owner; an explicit profile may only confirm that same owner."""
+    home = _owner_home(home)
+    named = home.parent.name == "profiles"
+    profile = home.name if named else "default"
+    if named and (profile == "default" or profile != profile.strip().lower()):
+        raise svc.ServiceError(422, "session backend home cannot be selected as a Hermes profile")
+    settings = lb_settings.load()
+    if settings["profile"] and settings["profile"] != profile:
+        raise svc.ServiceError(422, "classify profile must match the session backend; leave it empty to inherit")
+    return {**settings, "profile": profile}
+
+
+def owned_session(session_id: str, started: float, home: Path) -> bool:
     """True only for a `tool` session that began after this child was started (state.db read-only)."""
-    db = profile_home(env) / "state.db"
+    db = home / "state.db"
     try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=5)
         try:
             row = conn.execute("select source, started_at from sessions where id = ?", (session_id,)).fetchone()
         finally:
@@ -213,11 +229,13 @@ def argv_for(query_file: Path, settings: dict) -> list[str]:
 def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float = CALL_TIMEOUT) -> tuple[str, str | None]:
     """Run one oneshot call; returns (reply text, oneshot session id). Raises on timeout or a non-zero exit.
 
-    `env` is the child environment (None inherits). The live backend inherits HERMES_HOME of the real home,
-    where the subscription lives. The child gets its own process group so a timeout takes down anything it
-    spawned; without that a hung grandchild keeps the pipes open and the call never returns.
+    Preserve the supplied or inherited environment, but pin HERMES_HOME and -p to the transcript owner.
+    The child gets its own process group so a timeout also takes down its descendants.
     """
-    tmp_dir = Path(home) / "logbuch" / "tmp"
+    home = _owner_home(Path(home))
+    settings = owner_settings(home)
+    child_env = {**(os.environ if env is None else env), "HERMES_HOME": str(home)}
+    tmp_dir = home / "logbuch" / "tmp"
     tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix="classify-", suffix=".txt", dir=tmp_dir)
     query_file = Path(name)
@@ -227,7 +245,7 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
             fh.write(prompt)
         started = time.time()
         proc = subprocess.Popen(
-            argv_for(query_file, lb_settings.load()), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            argv_for(query_file, settings), env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, text=True, start_new_session=True,
         )
         try:
@@ -238,7 +256,7 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
             proc.communicate()
             raise
         session_id = session_id_of(err)
-        drop_session(session_id, started, env)
+        drop_session(session_id, started, home, settings["profile"], child_env)
         if proc.returncode != 0:
             raise RuntimeError(f"hermes exited {proc.returncode}")
         return out, session_id
@@ -246,14 +264,14 @@ def call_model(home: Path, prompt: str, env: dict | None = None, timeout: float 
         query_file.unlink(missing_ok=True)
 
 
-def drop_session(session_id: str | None, started: float, env: dict | None) -> None:
+def drop_session(session_id: str | None, started: float, home: Path, profile: str, env: dict) -> None:
     """Delete the classify call's own session (best effort, logged on failure); any other id is left alone."""
     if not session_id:
         return
-    if not owned_session(session_id, started, env):
+    if not owned_session(session_id, started, home):
         log.warning("logbuch classify: session %s is not this call's own tool session, not deleted", session_id)
         return
-    argv = ["hermes", "-p", lb_settings.load()["profile"], "sessions", "delete", "-y", session_id]
+    argv = ["hermes", "-p", profile, "sessions", "delete", "-y", session_id]
     try:
         done = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError):
@@ -278,13 +296,14 @@ def start_body(home: Path, body) -> dict:
     Returns {pending: [ids]} at once (409 while a run is going), because a buffered plugin-host
     request would time out on up to 50 model calls; progress shows in `status()`.
     """
-    limit = clean_limit(body, lb_settings.load()["classify_limit"])
+    limit = clean_limit(body, owner_settings(home)["classify_limit"])
     if not _run_lock.acquire(blocking=False):
         raise svc.ServiceError(409, "a classify run is already in progress")
     try:
         items = svc.unlabelled_items(home, limit)
         _begin(items)
-        threading.Thread(target=_run_held, args=(home, items), name="logbuch-classify", daemon=True).start()
+        threading.Thread(target=copy_context().run, args=(_run_held, home, items),
+                         name="logbuch-classify", daemon=True).start()
     except BaseException:
         _finish(None)
         _run_lock.release()
@@ -336,7 +355,7 @@ def _classify_one(home: Path, item: dict, data: lb_data.Data, env: dict | None, 
         result["outcome"] = "parsed"
     except subprocess.TimeoutExpired:
         log.warning("logbuch classify: %s timed out after %ss", item["id"], timeout)
-    except (ReplyError, RuntimeError, OSError) as exc:
+    except (ReplyError, RuntimeError, OSError, svc.ServiceError) as exc:
         log.warning("logbuch classify: %s failed: %s", item["id"], exc)
     return result
 
@@ -349,6 +368,7 @@ def run(home: Path, limit: int, env: dict | None = None, timeout: float = CALL_T
     Items that already carry a label (manual, llm or rule) are never sent to the model. `report`, when
     given, receives one dict per item (id, outcome, session_id, label) for drivers and tests.
     """
+    owner_settings(home)
     if not _run_lock.acquire(blocking=False):
         raise svc.ServiceError(409, "a classify run is already in progress")
     try:
@@ -365,7 +385,8 @@ def _label(home: Path, items: list[dict], env: dict | None, timeout: float, repo
     try:
         data = lb_data.load(home)
         with ThreadPoolExecutor(max_workers=MAX_PARALLEL) as pool:
-            futures = [pool.submit(_classify_one, home, item, data, env, timeout, call) for item in items]
+            futures = [pool.submit(copy_context().run, _classify_one, home, item, data, env, timeout, call)
+                       for item in items]
             for future in as_completed(futures):
                 result = future.result()
                 if result["outcome"] == "parsed":

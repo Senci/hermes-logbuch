@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextvars import ContextVar
 from pathlib import Path
 from unittest import mock
 
@@ -52,23 +53,22 @@ def process_alive(pid: int) -> bool:
 
 
 class ClassifyCase(unittest.TestCase):
+    profile = "default"
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)
-        self.home = root / "home"
-        self.home.mkdir()
+        self.home = root / "home" if self.profile == "default" else root / "home" / "profiles" / self.profile
+        self.home.mkdir(parents=True)
         bin_dir = root / "bin"
         bin_dir.mkdir()
         shutil.copy(FAKE, bin_dir / "hermes")
         os.chmod(bin_dir / "hermes", 0o755)
         self.log = root / "fake-hermes.jsonl"
-        self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_HERMES_LOG=str(self.log),
-                        FAKE_HERMES_STATE_DB=str(self.home / "state.db"))
+        self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", FAKE_HERMES_LOG=str(self.log))
         self.env.pop("HERMES_HOME", None)
-        home_patch = mock.patch.object(classify, "profile_home", return_value=self.home)
-        home_patch.start()
-        self.addCleanup(home_patch.stop)
+        self.env.pop("FAKE_HERMES_READ_ONLY", None)
         support.use_settings(self, data_file=str(support.write_data(root / "data.json")))
         conn = support.make_state_db(self.home / "state.db")
         conn.commit()
@@ -448,12 +448,12 @@ class TestRun(ClassifyCase):
         self.assertTrue(report["U"]["session_id"].startswith("fake_"))
         self.assertEqual(self.tmp_files(), [])
 
-    def test_model_provider_and_profile_come_from_the_settings(self):
-        support.use_settings(self, classify_model="model-x", provider="prov-y", profile="work")
+    def test_model_and_provider_come_from_the_settings(self):
+        support.use_settings(self, classify_model="model-x", provider="prov-y", profile="default")
         self.add_chain("U", "MODE:ok one")
         self.run_classify()
         argv = self.calls()[0]["argv"]
-        self.assertEqual(argv[:2], ["-p", "work"])
+        self.assertEqual(argv[:2], ["-p", "default"])
         self.assertEqual(argv[argv.index("-m") + 1], "model-x")
         self.assertEqual(argv[argv.index("--provider") + 1], "prov-y")
 
@@ -484,10 +484,11 @@ class TestRun(ClassifyCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_each_call_deletes_its_own_session_after_the_reply(self):
-        support.use_settings(self, profile="work")
         self.add_chain("U", "MODE:ok one")
         _counts, report = self.run_classify()
-        self.assertEqual(self.deleted(), [{"profile": "work", "session": report["U"]["session_id"]}])
+        sid = report["U"]["session_id"]
+        self.assertEqual(self.deleted(), [{"home": str(self.home), "session": sid}])
+        self.assertIsNone(self.conn.execute("select id from sessions where id = ?", (sid,)).fetchone())
 
     def test_a_failed_session_delete_still_stores_the_label(self):
         self.add_chain("U", "MODE:ok one")
@@ -519,10 +520,11 @@ class TestRun(ClassifyCase):
         self.assertEqual(self.deleted(), [], "a fresh interactive session is not the child's")
 
     def test_an_unreadable_state_db_deletes_nothing(self):
-        self.add_chain("U", "MODE:ok one")
-        with mock.patch.object(classify, "profile_home", return_value=self.home / "missing"):
-            counts, _report = self.run_classify()
-        self.assertEqual((counts["labelled"], self.deleted()), (1, []))
+        home = self.home / "missing"
+        _reply, sid = classify.call_model(home, "MODE:ok one", env=dict(self.env, FAKE_HERMES_READ_ONLY="1"))
+        self.assertTrue(sid.startswith("fake_"))
+        self.assertEqual(self.deleted(), [])
+        self.assertFalse((home / "state.db").exists())
 
     def test_planted_secrets_reach_neither_argv_nor_the_query_file(self):
         prompt = f"MODE:ok check {SK} and {GLPAT} then token={TOKEN} with Authorization: Bearer {BEARER}\n{PEM}\n" + "pad " * 200
@@ -640,16 +642,16 @@ class TestRun(ClassifyCase):
         self.assertGreaterEqual(peak, 2)
         self.assertLessEqual(peak, 3)
 
-    def test_the_child_environment_is_the_parameter_and_defaults_to_inherit(self):
+    def test_the_child_keeps_the_given_or_inherited_environment_but_pins_home(self):
         self.add_chain("A", "MODE:ok one")
         self.add_chain("B", "MODE:ok two")
         classify.run(self.home, 1, env=dict(self.env))
         classify.run(self.home, 1, env=dict(self.env, HERMES_HOME="/somewhere/else"))
-        self.assertEqual([c["hermes_home"] for c in self.calls()], [None, "/somewhere/else"])
+        self.assertEqual([c["hermes_home"] for c in self.calls()], [str(self.home)] * 2)
         self.add_chain("C", "MODE:ok three")
         with mock.patch.dict(os.environ, dict(self.env, HERMES_HOME="/inherited/home")):
             classify.run(self.home, 1)
-        self.assertEqual(self.calls()[-1]["hermes_home"], "/inherited/home")
+        self.assertEqual(self.calls()[-1]["hermes_home"], str(self.home))
 
     def test_a_second_run_while_one_is_going_is_409_and_the_lock_is_released_after(self):
         self.add_chain("U", "MODE:hold wait here")
@@ -748,7 +750,7 @@ class TestRoute(ClassifyCase):
         self.assertEqual(self.calls(), [])
 
     def test_state_db_is_left_untouched(self):
-        os.environ.pop("FAKE_HERMES_STATE_DB")
+        os.environ["FAKE_HERMES_READ_ONLY"] = "1"
         self.add_chain("U1", "MODE:ok one")
         self.conn.close()
         path = self.home / "state.db"
@@ -756,6 +758,71 @@ class TestRoute(ClassifyCase):
         api.classify({"limit": 5})
         wait_idle(self)
         self.assertEqual((path.stat().st_mtime_ns, path.read_bytes()), before)
+
+
+class TestOwnerIsolation(ClassifyCase):
+    profile = "work"
+
+    def deleted(self):
+        path = Path(str(self.log) + ".deleted")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_model_and_cleanup_are_pinned_to_the_transcript_home(self):
+        sibling = self.home.with_name("other")
+        sibling.mkdir()
+        with support.make_state_db(sibling / "state.db") as other:
+            self.addCleanup(other.close)
+            self.add_chain("U", "MODE:ok one")
+            before = (sibling / "state.db").read_bytes()
+            report = []
+            classify.run(self.home, 1, env=dict(self.env, HERMES_HOME=str(sibling)), report=report)
+        self.assertEqual(self.calls()[0]["argv"][:3], ["-p", self.profile, "chat"])
+        self.assertEqual(self.calls()[0]["hermes_home"], str(self.home))
+        self.assertEqual(self.deleted(), [{"home": str(self.home), "session": report[0]["session_id"]}])
+        self.assertEqual((sibling / "state.db").read_bytes(), before)
+
+    def test_parent_segments_do_not_redirect_the_child_to_default(self):
+        root = self.home.parent.parent
+        with support.make_state_db(root / "state.db") as default:
+            self.addCleanup(default.close)
+        (self.home / "subdir").mkdir()
+        classify.call_model(self.home / "subdir" / "..", "prompt", env=self.env)
+        self.assertEqual(self.calls()[0]["hermes_home"], str(self.home))
+
+    def test_cleanup_can_read_an_owner_path_with_uri_metacharacters(self):
+        home = self.home.parent.parent.with_name("custom #home?")
+        home.mkdir()
+        with support.make_state_db(home / "state.db") as conn:
+            self.addCleanup(conn.close)
+        _reply, sid = classify.call_model(home, "prompt", env=self.env)
+        self.assertEqual(self.deleted(), [{"home": str(home), "session": sid}])
+
+    def test_a_reserved_default_profile_directory_is_rejected_before_spawn(self):
+        with mock.patch.object(classify.subprocess, "Popen", side_effect=AssertionError("must not spawn")) as spawn, \
+                self.assertRaises(svc.ServiceError) as err:
+            classify.call_model(self.home.with_name("default"), "prompt", env=self.env)
+        self.assertEqual(err.exception.status, 422)
+        spawn.assert_not_called()
+
+    def test_an_explicit_cross_owner_override_is_rejected_before_spawn(self):
+        support.use_settings(self, profile="default")
+        with tempfile.TemporaryDirectory() as root:
+            owner = Path(root) / "profiles" / "work"
+            with self.assertRaises(svc.ServiceError) as err, mock.patch.object(classify.subprocess, "Popen") as spawn:
+                classify.start_body(owner, {})
+            self.assertEqual(err.exception.status, 422)
+            spawn.assert_not_called()
+
+    def test_background_workers_keep_the_request_profile_settings(self):
+        scoped = ContextVar("test_profile_settings", default={"profile": "default"})
+        scoped.set({"profile": self.profile, "classify_model": "scoped-model"})
+        self.add_chain("U", "MODE:ok one")
+        with mock.patch.object(classify.lb_settings, "read_entry", scoped.get), \
+                mock.patch.dict(os.environ, self.env):
+            self.assertEqual(classify.start_body(self.home, {})["pending"], ["U"])
+            state = wait_idle(self)
+        self.assertEqual(state["last"]["labelled"], 1)
+        self.assertIn("scoped-model", self.calls()[0]["argv"])
 
 
 class TestNoShell(unittest.TestCase):
