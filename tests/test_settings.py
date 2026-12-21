@@ -40,7 +40,7 @@ class TestLoad(unittest.TestCase):
     def test_empty_config_gives_the_defaults(self):
         self.assertEqual(self.load({}), settings.defaults())
         self.assertEqual(settings.defaults(), {
-            "data_file": "", "classify_model": "claude-haiku-5-5", "provider": "anthropic", "profile": "default",
+            "data_file": "", "classify_model": "claude-haiku-5-5", "provider": "anthropic", "profile": "",
             "classify_limit": 20,
         })
 

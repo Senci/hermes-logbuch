@@ -1,68 +1,127 @@
-// ctx.rest follows the active gateway on every call, so connection and profile are in every query key.
-import { captureGatewayFileDownload, host, queryClient, useQuery } from '@hermes/plugin-sdk'
-
-import { useBackend, useLiveQuery } from 'hermes-plugin-ui-kit/live.js'
+// ctx.rest targets the focused owner's backend, not necessarily the window socket.
+import { captureGatewayFileDownload, gatewayActivationEpoch, host, queryClient, useGatewayActivationEpoch, useQuery, useValue } from '@hermes/plugin-sdk'
 
 import { classifyPollMs } from './logic.js'
 import { ID, STALE_MS } from './model.js'
-import { api } from './state.js'
+import { $focusRevision, api, restOwner } from './state.js'
 
-const scopeKey = (conn, profile) => [ID, conn, profile]
-const sessionsKey = (conn, profile) => [...scopeKey(conn, profile), 'sessions']
+const sessionsKey = ({ conn, profile, epoch, revision }) => [ID, conn, profile, epoch, revision, 'sessions']
+const sameOwner = (a, b) => !!a && !!b && a.conn === b.conn && a.profile === b.profile
 
-const fetchSessions = () => (api ? api.rest('/sessions') : Promise.reject(new Error('logbuch not loaded')))
+export function isCurrent(scope) {
+  const { focusedSessionOwner, connectionId } = host.state
+  return !!api && scope?.context === api && !!scope.profile &&
+    scope.epoch === gatewayActivationEpoch() && scope.revision === $focusRevision.get() &&
+    sameOwner(scope, restOwner(focusedSessionOwner.get(), connectionId.get()))
+}
 
-// The one polling query. A previous payload carries over only from the same connection and profile.
+class StaleScope extends Error {}
+
+function guard(scope) {
+  if (!isCurrent(scope)) throw new StaleScope('The Logbuch backend selection changed or is unresolved')
+}
+
+function useScope() {
+  const { focusedSessionOwner, connectionId } = host.state
+  const owner = useValue(focusedSessionOwner)
+  const ambient = useValue(connectionId)
+  const epoch = useGatewayActivationEpoch()
+  const revision = useValue($focusRevision)
+  return { ...restOwner(owner, ambient), epoch, revision, context: api }
+}
+
+async function scopedRest(scope, path, options) {
+  guard(scope)
+  try {
+    return await scope.context.rest(path, options)
+  } finally {
+    guard(scope)
+  }
+}
+
 export function useSessions() {
-  const { conn, profile } = useBackend()
-  const q = useLiveQuery({
-    queryKey: sessionsKey(conn, profile),
-    queryFn: fetchSessions,
-    placeholderData: (prev, prevQuery) =>
-      prevQuery && prevQuery.queryKey[1] === conn && prevQuery.queryKey[2] === profile ? prev : undefined,
-    pollMs: query => classifyPollMs(query.state.data),
-    staleTime: STALE_MS
+  const scope = useScope()
+  const queryKey = sessionsKey(scope)
+  const q = useQuery({
+    queryKey,
+    queryFn: () => scopedRest(scope, '/sessions'),
+    enabled: !!scope.profile,
+    refetchInterval: query => classifyPollMs(query.state.data),
+    staleTime: STALE_MS,
+    retry: (count, error) => !(error instanceof StaleScope) && count < 2
   })
-  return { ...q, conn, profile }
+  return { ...q, queryKey, scope, conn: scope.conn, profile: scope.profile }
 }
 
-// Read-only view of the cache entry for sidebar rows (no fetch, no timer); useSessions() keeps it fresh.
-export function useCachedSessions() {
-  const { conn, profile } = useBackend()
-  return useQuery({ queryKey: sessionsKey(conn, profile), queryFn: fetchSessions, enabled: false, staleTime: Infinity }).data
+// v1.0.8 row slots expose only a durable ID, not a row owner. Only the focused
+// row can be attributed safely (session IDs can be duplicated across sources).
+export function useCachedSessions(sessionId) {
+  const scope = useScope()
+  const focused = useValue(host.state.focusedStoredSessionId)
+  const { data } = useQuery({ queryKey: sessionsKey(scope), enabled: false, staleTime: Infinity })
+  return scope.profile && focused === sessionId ? data : undefined
 }
 
-// Save a label. The returned item replaces the row at once; the refetch that follows is the truth.
-export async function putLabel(id, body) {
-  const key = sessionsKey(host.state.connectionId.get() ?? '', host.state.profile.get() ?? '')
-  const item = await api.rest(`/labels/${encodeURIComponent(id)}`, { method: 'PUT', body })
-  queryClient.setQueryData(key, old => (old ? { ...old, items: old.items.map(i => (i.id === item.id ? item : i)) } : old))
-  await queryClient.invalidateQueries({ queryKey: key.slice(0, 3) })
+export async function putLabel(id, body, scope) {
+  const item = await scopedRest(scope, `/labels/${encodeURIComponent(id)}`, { method: 'PUT', body })
+  const queryKey = sessionsKey(scope)
+  // An older poll must not overwrite the returned label while a new poll starts.
+  await queryClient.cancelQueries({ queryKey, exact: true })
+  guard(scope)
+  queryClient.setQueryData(queryKey, old => (old ? { ...old, items: old.items.map(i => (i.id === item.id ? item : i)) } : old))
+  void queryClient.invalidateQueries({ queryKey, exact: true })
   return item
 }
 
-// Start a background classify run; the refetch shows the pending rows and switches to the fast poll.
-export async function startClassify() {
-  const key = sessionsKey(host.state.connectionId.get() ?? '', host.state.profile.get() ?? '')
-  const out = await api.rest('/classify', { method: 'POST', body: {} })
-  await queryClient.invalidateQueries({ queryKey: key.slice(0, 3) })
+export async function startClassify(scope) {
+  const out = await scopedRest(scope, '/classify', { method: 'POST', body: {} })
+  guard(scope)
+  void queryClient.invalidateQueries({ queryKey: sessionsKey(scope), exact: true })
   return out
 }
 
-// Capture the save door right before the request: a file belongs to the connection that wrote it (SDK rule).
-export async function exportDigest(week) {
+const sameAsWindow = (scope, conn, profile) => !!scope?.profile &&
+  scope.profile === profile && scope.conn === (conn || '')
+
+export function useCanExport(scope) {
+  const conn = useValue(host.state.connectionId)
+  const profile = useValue(host.state.gatewayProfile)
+  return sameAsWindow(scope, conn, profile)
+}
+
+export async function exportDigest(week, scope) {
+  guard(scope)
+  // v1.0.8's save door captures the ambient gateway, unlike ctx.rest.
+  if (!sameAsWindow(scope, host.state.connectionId.get(), host.state.gatewayProfile.get())) {
+    throw new Error('Switch the window to this backend before exporting its digest')
+  }
   const save = captureGatewayFileDownload()
-  const out = await api.rest('/digest/file', { method: 'POST', body: { week } })
+  const out = await scopedRest(scope, '/digest/file', { method: 'POST', body: { week } })
   if (!out || typeof out.path !== 'string' || typeof out.name !== 'string') throw new Error('digest answer has no path and name')
+  guard(scope)
   await save(out.path, out.name)
+  guard(scope)
   return out
 }
 
-export function openSession(id) {
-  void host.openSession(id)
+export async function openSession(id, scope) {
+  if (!isCurrent(scope)) return
+  let route
+  try {
+    route = (await host.profileRoutes(scope.conn || undefined)).find(r => r.connectionId === scope.conn && r.profile === scope.profile)
+  } catch {
+    return
+  }
+  if (!isCurrent(scope)) return
+  if (route) return host.openSession(id, { route })
+  // A legacy ambient route need not appear in the registry. Never replace a
+  // known but missing non-ambient route with a profile-only open.
+  if (sameAsWindow(scope, host.state.connectionId.get(), host.state.gatewayProfile.get())) {
+    return host.openSession(id, { profile: scope.profile })
+  }
 }
 
-// Idempotent, never toggles; older desktops have no revealPane, so the full page is the way in.
+// Idempotent, never toggles.
 export function reveal(paneId, path) {
   if (typeof host.revealPane === 'function') host.revealPane(paneId)
   else host.navigate(path)

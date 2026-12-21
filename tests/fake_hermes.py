@@ -3,9 +3,8 @@
 
 Appends two JSON lines to $FAKE_HERMES_LOG per call (event start with argv, the query file text and its
 modes; event end) and answers by the `MODE:<name>` marker found in the query text. Synthetic data only.
-`-p <profile> sessions delete -y <id>` appends {profile, session} to $FAKE_HERMES_LOG.deleted instead.
-Like the real CLI, a chat call records its own `tool` session in $FAKE_HERMES_STATE_DB (when set) and names
-it on a stderr `session_id:` line.
+Both commands resolve the CLI profile against HERMES_HOME, including a sticky default for bare calls.
+Chat writes a `tool` row and reports its id on stderr; delete removes that row and logs the target.
 """
 
 import json
@@ -16,6 +15,7 @@ import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 VALID = {"topic": "OPS", "value": 3, "summary": "Fixed the production issue"}
 PLAIN = {
@@ -39,9 +39,8 @@ def log(path, record):
         os.close(fd)
 
 
-def record_session() -> None:
-    db = os.environ.get("FAKE_HERMES_STATE_DB")
-    if db:
+def record_session(db: Path) -> None:
+    if not os.environ.get("FAKE_HERMES_READ_ONLY"):
         conn = sqlite3.connect(db, timeout=10)
         with conn:
             conn.execute("insert into sessions (id, source, started_at) values (?, 'tool', ?)", ("fake_%d" % os.getpid(), time.time()))
@@ -50,8 +49,24 @@ def record_session() -> None:
 
 def main() -> int:
     args = sys.argv[1:]
-    if args[2:5] == ["sessions", "delete", "-y"] and len(args) == 6:
-        log(os.environ["FAKE_HERMES_LOG"] + ".deleted", {"profile": args[1], "session": args[5]})
+    home = Path(os.environ["HERMES_HOME"]).resolve()
+    root = home.parent.parent if home.parent.name == "profiles" else home
+    cmd = args
+    if args[:1] == ["-p"]:
+        profile = args[1].strip().lower()
+        home = root if profile == "default" else root / "profiles" / profile
+        cmd = args[2:]
+    elif home == root and (root / "active_profile").exists():
+        profile = (root / "active_profile").read_text().strip()
+        if profile and profile != "default":
+            home = root / "profiles" / profile
+    db = home / "state.db"
+    if cmd[:3] == ["sessions", "delete", "-y"] and len(cmd) == 4:
+        conn = sqlite3.connect(db, timeout=10)
+        with conn:
+            conn.execute("delete from sessions where id = ?", (cmd[3],))
+        conn.close()
+        log(os.environ["FAKE_HERMES_LOG"] + ".deleted", {"home": str(home), "session": cmd[3]})
         return 0
     query_file = args[args.index("--query-file") + 1] if "--query-file" in args else None
     text = ""
@@ -65,8 +80,8 @@ def main() -> int:
     path = os.environ["FAKE_HERMES_LOG"]
     log(path, {"event": "start", "pid": os.getpid(), "t": time.time(), "mode": mode, "argv": args,
                "query_file": query_file, "query_text": text, "modes": modes,
-               "hermes_home": os.environ.get("HERMES_HOME")})
-    record_session()
+               "hermes_home": str(home)})
+    record_session(db)
     if mode == "fail":
         sys.stderr.write("boom\n")
         return 3
