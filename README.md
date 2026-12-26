@@ -164,12 +164,10 @@ Seven projects for [Hermes Agent](https://github.com/NousResearch/hermes-agent),
 
 ## Star history
 
-One chart for the whole family. A star moves the line.
-
-<a href="https://star-history.com/#Senci/hermes-kanban-graph&Senci/hermes-logbuch&Senci/hermes-mergeable&Senci/hermes-lavish-status&Senci/hermes-epeios&Senci/pyrakmon&Senci/hygieia&Date">
+<a href="https://star-history.com/#Senci/hermes-logbuch&Date">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Senci/hermes-kanban-graph,Senci/hermes-logbuch,Senci/hermes-mergeable,Senci/hermes-lavish-status,Senci/hermes-epeios,Senci/pyrakmon,Senci/hygieia&type=Date&theme=dark">
-    <img alt="Star history of the seven projects" src="https://api.star-history.com/svg?repos=Senci/hermes-kanban-graph,Senci/hermes-logbuch,Senci/hermes-mergeable,Senci/hermes-lavish-status,Senci/hermes-epeios,Senci/pyrakmon,Senci/hygieia&type=Date">
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Senci/hermes-logbuch&type=Date&theme=dark">
+    <img alt="Star history of Logbuch" src="https://api.star-history.com/svg?repos=Senci/hermes-logbuch&type=Date">
   </picture>
 </a>
 
