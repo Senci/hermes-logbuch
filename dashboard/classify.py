@@ -7,7 +7,7 @@ withheld whole (placeholder WITHHELD, D53); every other text is redacted first a
 then cut to 400 chars. The text travels in a 0600 query file under $HERMES_HOME/logbuch/tmp/ (removed in a
 `finally`), never in argv. The reply must be strict JSON {topic, value, summary}; anything else is an
 error and stores nothing. Storage and precedence (manual > llm > rule) are `store_llm_label`.
-The desktop lists `--source tool` sessions in project lanes (Hermes PR 134756 is open), so each call's session
+The desktop lists `--source tool` sessions in project lanes, so each call's session
 is deleted once its reply is read: the label lives in labels.db, the session holds nothing else. The id comes
 from the child's stderr only, and is deleted only when state.db shows a `tool` session that began after the
 child started.
@@ -80,7 +80,10 @@ _BARE_PREFIX = re.compile(r"(?<![A-Za-z0-9])(?:sk-|glpat-|gh[pousr]_|xox[abprs]-
 _AUTH_HEADER = re.compile(r"(?i)\bauthorization\s*:")
 _BEARER_WORD = re.compile(r"\bBearer\s+\S")
 _KEYED_WORD = re.compile(r"(?i)(?:token|secret|passwd|password|api[_-]?key)[\"']?\s*[:=]\s*[\"']?")
-_SIGNALS = (_PEM, _BEARER, _PREFIXED, _KEYED, _BARE_PREFIX, _AUTH_HEADER, _BEARER_WORD, _KEYED_WORD)
+# Short password names ("tests pass: 45" is none), and the password in a URL such as postgres://user:password@host.
+_PASSWORD = re.compile(r"(?i)((?<![A-Za-z0-9])(?:(?:pw|pwd|passphrase)[\"']?\s*[:=]|pass\s*=)\s*[\"']?)[^\s\"',;&]+")
+_URL_PASSWORD = re.compile(r"(://[^\s/:@]*:)[^\s/@]+(?=@)")
+_SIGNALS = (_PASSWORD, _URL_PASSWORD, _PEM, _BEARER, _PREFIXED, _KEYED, _BARE_PREFIX, _AUTH_HEADER, _BEARER_WORD, _KEYED_WORD)
 _LINE_BREAKS = re.compile(r"[\r\n]")
 
 
@@ -100,7 +103,8 @@ def redact(text: str) -> str:
     text = _BEARER.sub("Bearer " + MARK, text)
     text = _SPLIT_KEY.sub(r"\1", text)
     text = _PREFIXED.sub(MARK, text)
-    text = _KEYED.sub(lambda m: m.group(1) + MARK, text)
+    for pattern in (_KEYED, _PASSWORD, _URL_PASSWORD):
+        text = pattern.sub(lambda m: m.group(1) + MARK, text)
     while (tailless := _MARK_TAIL.sub(MARK, text)) != text:
         text = tailless
     text = _CUT_KEY.sub(MARK, text)

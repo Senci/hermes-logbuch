@@ -5,6 +5,6 @@ badge). The agent half registers no tools or hooks; state.db is only read, label
 $HERMES_HOME/logbuch/labels.db.
 """
 
+from hermes_sdk import Plugin
 
-def register(ctx) -> None:
-    return None
+plugin = Plugin()

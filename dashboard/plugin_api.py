@@ -29,6 +29,14 @@ if _HERE not in sys.path:
 
 import classify as lb_classify  # noqa: E402
 import lb_service as svc  # noqa: E402
+import lb_settings  # noqa: E402
+
+try:
+    from hermes_cli.config import load_config_readonly
+except ImportError:
+    pass
+else:
+    lb_settings.load_config = load_config_readonly
 
 router = APIRouter()
 

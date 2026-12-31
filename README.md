@@ -4,7 +4,7 @@
 
 [![Release](https://img.shields.io/github/v/release/Senci/hermes-logbuch?labelColor=1e1033&color=8b5cf6&style=flat-square)](https://github.com/Senci/hermes-logbuch/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/Senci/hermes-logbuch/check.yml?branch=main&label=CI&labelColor=1e1033&style=flat-square)](https://github.com/Senci/hermes-logbuch/actions/workflows/check.yml)
-[![Hermes 1.0.8 or newer](https://img.shields.io/badge/Hermes-%3E=_1.0.8-8b5cf6?labelColor=1e1033&style=flat-square)](https://github.com/NousResearch/hermes-agent)
+[![Hermes 1.1.0 or newer](https://img.shields.io/badge/Hermes-%3E=_1.1.0-8b5cf6?labelColor=1e1033&style=flat-square)](https://github.com/NousResearch/hermes-agent)
 [![Hermes Marketplace](https://img.shields.io/badge/Marketplace-listed-8b5cf6?labelColor=1e1033&style=flat-square)](https://hermes-agent.nousresearch.com/marketplace/logbuch)
 [![MIT license](https://img.shields.io/badge/license-MIT-8b5cf6?labelColor=1e1033&style=flat-square)](LICENSE)
 [![Stars](https://img.shields.io/github/stars/Senci/hermes-logbuch?labelColor=1e1033&color=8b5cf6&style=flat-square)](#star-history)
@@ -29,7 +29,7 @@ It covers the interactive sessions (desktop and CLI) of the profile the backend 
 
 ## Install
 
-Needs Hermes 1.0.8 or newer. The pane and the page need Hermes Desktop.
+Needs Hermes 1.1.0 or newer. The pane and the page need Hermes Desktop.
 
 ```sh
 hermes plugins install logbuch --enable
@@ -124,7 +124,7 @@ message and the session's commit and MR calls, never from tool output.
 | No **Logbuch** tab | the desktop half is off, or the tab is hidden | switch it on, or show it from the command palette |
 | The pane names a backend it cannot reach | that backend is down or does not have the plugin | install and enable the plugin there |
 | Your topics are missing | the data file cannot be read or is invalid, so the built-in set is used | look for the error in the backend log and fix the file |
-| Sidebar badges only on the focused session | Hermes 1.0.8 tells the sidebar slot nothing but a session ID | nothing, this is a known limit |
+| Sidebar badges only on the focused session | Hermes tells the sidebar slot nothing but a session ID | nothing, this is a known limit |
 | A banner about the sessions database | it lacks a column that Logbuch reads, so counts are less exact | labels still work. [Open an issue](https://github.com/Senci/hermes-logbuch/issues) with your Hermes version |
 
 ## Documentation
