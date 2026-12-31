@@ -7,11 +7,14 @@ default, so a hand-edited config never breaks a route.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
 log = logging.getLogger("logbuch.settings")
 
 PLUGIN_ID = "logbuch"
+# Hermes' config reader, set by plugin_api.py: the catalog allows Hermes imports only there.
+load_config: Callable[[], dict] | None = None
 
 SCHEMA: dict[str, tuple[str, Any]] = {
     "data_file": ("string", ""),
@@ -27,16 +30,11 @@ def defaults() -> dict[str, Any]:
 
 
 def read_entry() -> dict:
-    """plugins.entries.logbuch.settings of the active profile's config; {} when Hermes is not importable."""
-    try:
-        from hermes_cli import config as hermes_config
-    except ImportError:
-        return {}
-    loader = getattr(hermes_config, "load_config_readonly", None)
-    if loader is None:
+    """plugins.entries.logbuch.settings of the active profile's config; {} outside Hermes."""
+    if load_config is None:
         return {}
     try:
-        cfg = loader() or {}
+        cfg = load_config() or {}
         entry = ((cfg.get("plugins") or {}).get("entries") or {}).get(PLUGIN_ID) or {}
         settings = entry.get("settings")
         return settings if isinstance(settings, dict) else {}

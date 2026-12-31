@@ -297,6 +297,16 @@ class TestWithheld(ClassifyCase):
         self.assertGreater(text.index(SK), classify.TEXT_CUT)
         self.assertEqual(classify.prepare(text), classify.WITHHELD)
 
+    def test_short_password_names_and_url_passwords_are_withheld(self):
+        for text in ("pw=hunter", "login with pwd: hunter", 'pass = "hunter"', "PASSPHRASE: hunter",
+                     "postgres://user:hunter@db.example/app", "redis://:hunter@cache:6379"):
+            with self.subTest(text):
+                self.assertEqual(classify.prepare("connect, " + text), classify.WITHHELD)
+                self.assertNotIn("hunter", classify.redact(text))
+        for text in ("tests pass: 45 of 45", "see http://localhost:3000/@user", "mail me@example.com"):
+            with self.subTest(text):
+                self.assertFalse(classify.has_key_signal(text))
+
     def test_texts_without_a_signal_are_only_redacted_and_cut(self):
         for text in ("max_tokens: 4000", "tokenizer: gpt", "the task-icon and risk-free plan", "bearer of bad news",
                      "authorization is pending", "the authorization code flow", "StoreFront and ord-450 were discussed", "key sk" + "ip and ghost_town"):
